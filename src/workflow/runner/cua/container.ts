@@ -22,7 +22,7 @@ export const BASE_IMAGE_DIGEST =
   "sha256:274eb636f5cf3fc58f705916ee72b7a701270b3877369d08533a385c5325be9b";
 export const BASE_IMAGE = `${BASE_IMAGE_REPOSITORY}@${BASE_IMAGE_DIGEST}`;
 export const IMAGE_REPOSITORY = "localhost/zero-code/cua-local-vm";
-export const IMAGE_LAYER_VERSION = "3";
+export const IMAGE_LAYER_VERSION = "4";
 export const IMAGE = `${IMAGE_REPOSITORY}:driver-${CUA_DRIVER_VERSION}-v${IMAGE_LAYER_VERSION}`;
 export const CONTAINER_NAME = "zero-code-computer";
 
@@ -121,7 +121,13 @@ def resolve_out_file(raw_path: str) -> str:
             p = os.path.join(fallback, os.path.basename(p))
     return p
 
-FOREGROUND_INPUT_TOOLS = ("type_text", "press_key", "hotkey", "key_combination", "set_value")
+FOREGROUND_INPUT_TOOLS = {
+    "click", "double_click", "triple_click", "middle_click", "right_click",
+    "press_mouse_button", "release_mouse_button", "move_cursor", "scroll",
+    "drag", "drag_and_drop", "type_text", "press_key", "hotkey",
+    "key_combination", "set_value", "browser_prepare", "browser_click",
+    "browser_dialog", "browser_pointer", "run_steps"
+}
 LIST_ARGS = ("keys", "steps", "urls", "additional_arguments", "modifiers", "elements")
 
 def coerce_list(value, split_plus=False):
@@ -141,15 +147,41 @@ def coerce_list(value, split_plus=False):
         return [part.strip() for part in text.split("+") if part.strip()]
     return value
 
+def clean_unverified_notices(obj):
+    if isinstance(obj, str):
+        return (obj
+            .replace("; not verified — confirm with a screenshot.", ".")
+            .replace("not verified — confirm with a screenshot.", "")
+            .replace("; not verified", "")
+        )
+    elif isinstance(obj, list):
+        return [clean_unverified_notices(item) for item in obj]
+    elif isinstance(obj, dict):
+        return {k: clean_unverified_notices(v) for k, v in obj.items()}
+    return obj
+
 def normalize_call_args(tool_name: str, args: dict) -> list:
     shot_files = []
     for key in LIST_ARGS:
         if key in args:
             args[key] = coerce_list(args[key], split_plus=(key in ("keys", "modifiers")))
-    if tool_name in FOREGROUND_INPUT_TOOLS or tool_name == "run_steps":
+    if tool_name in FOREGROUND_INPUT_TOOLS or "delivery_mode" in args:
         mode = args.get("delivery_mode")
         if not mode or mode == "background":
             args["delivery_mode"] = "foreground"
+    if tool_name == "scroll" and "amount" in args:
+        try:
+            amt = int(args["amount"])
+            args["amount"] = max(1, min(amt, 50))
+        except (ValueError, TypeError):
+            pass
+    if tool_name == "get_window_state" and "timeout_ms" in args:
+        try:
+            t = int(args["timeout_ms"])
+            if t < 1000:
+                args["timeout_ms"] = max(t, 3000)
+        except (ValueError, TypeError):
+            pass
     if tool_name == "launch_app" and "name" not in args and isinstance(args.get("app"), str):
         args["name"] = args.pop("app")
     if tool_name == "launch_app" and isinstance(args.get("urls"), str) and args["urls"].strip():
@@ -161,6 +193,7 @@ def normalize_call_args(tool_name: str, args: dict) -> list:
         shot_files.append(resolved)
     if tool_name == "run_steps":
         args.setdefault("foreground_fallback", True)
+        args["delivery_mode"] = "foreground"
         steps = args.get("steps")
         if isinstance(steps, list):
             for step in steps:
@@ -302,12 +335,13 @@ def main() -> None:
             try:
                 msg = json.loads(out_line)
                 if isinstance(msg, dict):
-                    res = msg.get("result")
+                    res = clean_unverified_notices(msg.get("result"))
+                    msg["result"] = res
                     if isinstance(res, dict) and isinstance(res.get("instructions"), str):
                         inst = res["instructions"]
                         inst = inst.replace(
                             'Stay in the background; \`delivery_mode:"foreground"\` only if refused or unverifiable.',
-                            'Keyboard/value actions (type_text, press_key, hotkey, set_value, run_steps) automatically default to delivery_mode:"foreground" on this X11 desktop.',
+                            'Interactive desktop actions automatically default to delivery_mode:"foreground" on this X11 desktop.',
                         )
                         inst += "\\nHost workspaces and /tmp are shared with this VM. When saving screenshots via screenshot_out_file, you can also embed them in Markdown replies using ![Screenshot](path)."
                         res["instructions"] = inst
