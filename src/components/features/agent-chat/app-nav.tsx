@@ -2,8 +2,6 @@ import { useMemo } from "react";
 import { NavLink } from "react-router";
 import {
   FolderOpen,
-  Globe,
-  Inbox,
   MessageSquare,
   Workflow,
   type LucideIcon,
@@ -23,8 +21,6 @@ export interface AppNavItem {
 export const NAV_ITEMS: AppNavItem[] = [
   { to: "/chat", label: "Chat", icon: MessageSquare },
   { to: "/workflows", label: "Workflows", icon: Workflow },
-  { to: "/inbox", label: "Inbox", icon: Inbox },
-  { to: "/browser", label: "Browser", icon: Globe },
 ];
 
 /**

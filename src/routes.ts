@@ -12,8 +12,6 @@ export default [
     route("chat", "routes/chat.tsx"),
     route("workflows", "routes/workflows-list.tsx"),
     route("workflows/:workflowId", "routes/workflow-editor.tsx"),
-    route("inbox", "routes/inbox.tsx"),
-    route("browser", "routes/browser-tab.tsx"),
     route("*", "routes/not-found.tsx"),
   ]),
 ] satisfies RouteConfig;

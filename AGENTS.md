@@ -3,29 +3,28 @@
 ## General
 
 - This repository is the Zero Code workflow builder (React/TypeScript).
-- Sources live in `src/`; the workflow engine is in `src/workflow/` (core TOML
-  model, SQLite store, runner), and the canvas UI is in
-  `src/components/features/workflow/`.
-- A high-performance alternative backend written in Rust lives in `backend/`
-  (Axum + Tokio + `rusqlite`), providing full API and WebSocket parity.
+- Frontend sources live in `src/`; the canvas UI is in `src/components/features/workflow/`.
+- The backend is written in Rust in `backend/` (Axum + Tokio + `rusqlite`), providing
+  the full API surface, WebSocket bridges (`/ws/agent`, `/ws/terminal`), SQLite persistence,
+  and static SPA serving.
 
 ## Verification commands
 
 - `npm run lint` (React Router typegen + `tsc` + ESLint + Prettier)
 - `npm run build`
-- `cargo check --manifest-path backend/Cargo.toml` (required when modifying Rust backend files in `backend/`)
+- `cargo check --manifest-path backend/Cargo.toml`
 
 There is no test suite in this repository, so those two commands are the gate
 before committing.
 
-## Dual-backend architecture
+## Backend architecture
 
-- Zero Code supports two backend runtimes sharing identical contracts:
-  1. **Node.js**: Embedded in Vite dev server via `workflow-engine-api` plugin
-     and standalone via `server/index.ts` (`node:sqlite`, `node:http`).
-  2. **Rust**: Axum-based server in `backend/` (`cargo run --manifest-path backend/Cargo.toml`).
-- When adding or modifying REST routes, WebSocket protocols, or configuration
-  keys, keep `src/workflow/runner/` and `backend/src/` in sync.
+- The backend runtime is pure Rust in `backend/`.
+- During development, Vite (`npm run dev`) proxies `/api`, `/hooks`, and `/ws`
+  to the Rust backend listening on port `3030` (`BACKEND_PORT`).
+- In production, the compiled binary (`./backend/target/release/zero-code-backend`)
+  serves both the REST/WebSocket endpoints and the built frontend SPA from
+  `build/client/index.html`.
 
 ## Workflow engine notes
 

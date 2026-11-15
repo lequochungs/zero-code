@@ -7,7 +7,6 @@ import {
   Clock,
   CheckCircle2,
   XCircle,
-  Inbox,
   Sparkles,
 } from "lucide-react";
 import { TemplateLibraryModal } from "../components/features/workflow/editor/TemplateLibraryModal";
@@ -88,13 +87,6 @@ export default function WorkflowsListPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-          <Link
-            to="/inbox"
-            className="flex items-center gap-2 rounded-xl border border-neutral-700 bg-neutral-900 px-3 py-2 text-xs font-medium text-neutral-300 hover:bg-neutral-800 sm:px-4"
-          >
-            <Inbox className="h-4 w-4 text-pink-400" />
-            <span>Inbox (Approvals)</span>
-          </Link>
           <button
             type="button"
             onClick={() => setShowTemplatesModal(true)}

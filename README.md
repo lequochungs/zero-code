@@ -2,15 +2,15 @@
 
 Zero Code is a self-hosted workflow automation platform and agent workspace.
 You design workflows on an interactive React Flow canvas that compiles to a
-declarative TOML document, run them with a local engine, and delegate coding or
+declarative TOML document, run them with a lightweight engine, and delegate coding or
 desktop tasks to AI agents over the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP) — including Codex and AGY — with integrated Computer Use inside an isolated
 desktop virtual container.
 
-The platform provides two interchangeable backend runtimes with identical API
-and WebSocket contracts: a Node.js 24+ engine integrated into the Vite developer
-server, and a high-performance Rust server (`zero-code-backend`) built with Axum,
-Tokio, and SQLite.
+The server is written in Rust (`zero-code-backend`) with Axum, Tokio, and SQLite,
+providing a high-performance, single-binary backend for all REST APIs, WebSockets,
+and static single-page application serving. During frontend development, Vite
+proxies API and WebSocket requests to the running Rust service.
 
 [MIT licensed](LICENSE).
 
@@ -42,25 +42,26 @@ Tokio, and SQLite.
 - **Developer chat workspace** — `/chat` combines multi-workspace agent chat with an
   integrated file tree, Monaco code editor, side-by-side git diff viewer, PTY terminal,
   and inline image rendering with lightbox preview.
-- **Dual-backend architecture** — run development or production on Node.js 24+, or
-  deploy the compiled Rust binary (`zero-code-backend`) for lower resource usage.
+- **High-performance Rust backend** — powered by Axum, Tokio, and SQLite, compiling to
+  a single binary that uses minimal memory (~10 MB RAM) and manages PTY terminals natively.
 
 ## Architecture
 
 ```text
 ┌─────────────────────────────── Browser (React Router SPA) ───────────────────────────────┐
-│  Workflow Canvas  ·  Agent Console  ·  Chat Workspace  ·  noVNC RFB Desktop  ·  Inbox   │
+│              Workflow Canvas  ·  Agent Console  ·  Chat Workspace  ·  noVNC RFB          │
 └───────────────┬──────────────────────────────────────────────┬───────────────────────────┘
                 │ REST /api/*, /hooks/*                        │ WebSockets (/ws/*)
                 ▼                                              ▼
-┌────────────────────────────────── Backend Service ───────────────────────────────────────┐
-│  Node.js (server/index.ts & Vite plugin)   OR   Rust (backend/ - Axum + Tokio)           │
+┌────────────────────────────────── Rust Backend Service ───────────────────────────────────┐
+│  zero-code-backend (backend/ - Axum + Tokio + SQLite)                                     │
 │  ├─ WorkflowStore           SQLite (workflows, versions, runs, gates)                    │
 │  ├─ WorkflowExecutor        TOML graph runner with JSONata evaluator & connectors        │
 │  ├─ WorkspaceRegistry       Filesystem tree, Monaco file preview, git diff, /raw assets  │
 │  ├─ CUA Orchestrator        Docker/Podman lifecycle for desktop VM container             │
 │  ├─ /ws/agent               Bidirectional ACP WebSocket bridge                           │
-│  └─ /ws/terminal            Bidirectional PTY terminal socket                            │
+│  ├─ /ws/terminal            Bidirectional native PTY terminal socket                     │
+│  └─ SPA Static Server       Serves build/client/ assets and index.html fallback          │
 └───────┬───────────────────────────────────────┬──────────────────────────────────┬───────┘
         │ stdio (NDJSON JSON-RPC)               │ docker/podman API & MCP          │ noVNC RFB (6081)
         ▼                                       ▼                                  ▼
@@ -70,16 +71,16 @@ Tokio, and SQLite.
 └───────────────────────┘             └────────────────────────────────┘ └─────────────────┘
 ```
 
-The client is built as a Single Page Application (`react-router` in SPA mode).
-The Node.js server mounts the REST routes (`createWorkflowHandler`), workspace
-endpoints, and WebSockets. The Rust backend in `backend/` serves the identical
-REST API, static files, and WebSockets.
+The frontend client is built as a Single Page Application (`react-router` in SPA mode).
+In development, the Vite server serves frontend components and proxies `/api`, `/hooks`,
+and `/ws` to the Rust backend. In production, the Rust binary serves both the backend
+endpoints and the prebuilt client SPA.
 
 ### Project layout
 
 | Path                                   | Contents                                                   |
 | -------------------------------------- | ---------------------------------------------------------- |
-| `src/routes/`                          | Routes: workflow canvas, list, chat, inbox, login, browser |
+| `src/routes/`                          | Routes: workflow canvas, list, chat, login                 |
 | `src/components/features/workflow/`    | React Flow canvas, node inspectors, drawer, Agent Console  |
 | `src/components/features/agent-chat/`  | Agent chat workspace, settings, session history, bubbles   |
 | `src/components/features/cua/`         | Native noVNC RFB viewer (`@novnc/novnc`) and snapshot pane |
@@ -87,22 +88,15 @@ REST API, static files, and WebSockets.
 | `src/components/features/files-tab/`   | Workspace file explorer and lazy Monaco code editor        |
 | `src/components/features/diff-viewer/` | Git branch and worktree diff viewer                        |
 | `src/workflow/core/`                   | TOML schemas (Zod), parser, validator, connector registry  |
-| `src/workflow/runner/`                 | Workflow engine, SQLite store, executor, and connectors    |
-| `src/workflow/runner/acp/`             | ACP adapter manager, catalog loader, and WebSocket handler |
-| `src/workflow/runner/cua/`             | TryCua Desktop VM container manager and CUA MCP wrapper    |
-| `src/workflow/runner/terminal/`        | PTY socket transport and Python fallback shim              |
 | `backend/`                             | Rust backend implementation (Axum, Tokio, rusqlite)        |
-| `server/`                              | Production Node.js server entry point (`server/index.ts`)  |
 | `bin/`                                 | CLI utilities: `wf.mjs` (engine CLI), `set-password.mjs`   |
 | `scripts/`                             | Deployment automation script (`deploy.sh`)                 |
 
 ## Requirements
 
-- **Node.js 24+** — required for the Node.js runner (`node:sqlite`).
-- **npm 11+** — package manager pinned in `package.json`.
+- **Rust & Cargo 1.80+** — required to build and run the backend (`backend/`).
+- **Node.js 24+ & npm 11+** — required for frontend tooling and building client assets.
 - **Docker or Podman** — required for the TryCua Desktop VM and Computer Use.
-- **Rust & Cargo 1.80+** (optional) — required only when building the Rust backend.
-- **Python 3** — used by the Node.js runner to provide a zero-native-dependency PTY shim.
 - **ACP Agent Provider** — `@agentclientprotocol/codex-acp` (downloaded on demand via `npx`)
   or `agy` on your `PATH`. Workflows can also run offline with `provider = "simulate"`.
 
@@ -118,17 +112,20 @@ cp .env.sample .env
 ### 2. Start the development server
 
 ```bash
+# In terminal 1: start Rust backend
+npm run dev:backend
+
+# In terminal 2: start frontend Vite dev server (proxies API and WebSockets)
 npm run dev
 ```
 
 Open <http://127.0.0.1:3001> in your browser.
 
-### 3. Alternative: Run with the Rust backend
+### 3. Production build and run
 
 ```bash
-# Build frontend and run Axum backend
 npm run build
-npm run start:rust
+npm start
 ```
 
 On first launch, if no admin account exists, an initial `admin` account is created
@@ -298,8 +295,9 @@ All configuration is handled through environment variables:
 
 | Variable                      | Default                                       | Purpose                                                       |
 | ----------------------------- | --------------------------------------------- | ------------------------------------------------------------- |
-| `PORT`                        | `3001`                                        | HTTP and WebSocket server port                                |
+| `PORT`                        | `3030`                                        | HTTP and WebSocket server port for Rust backend               |
 | `HOST`                        | `127.0.0.1`                                   | Server listen address                                         |
+| `BACKEND_PORT`                | `3030`                                        | Port targeted by Vite proxy in development mode               |
 | `WORKFLOW_DB_PATH`            | `./workflows.db`                              | SQLite database path for workflows and runs                   |
 | `WORKFLOW_DIR`                | `process.cwd()`                               | Working directory for CLI SQLite database lookups             |
 | `WORKSPACES_FILE`             | `./.zero-code/workspaces.json`                | Workspace registry JSON file path                             |
@@ -393,19 +391,19 @@ npm run auth -- <username> <password>
 
 ## Scripts Reference
 
-| Script                | Description                                               |
-| --------------------- | --------------------------------------------------------- |
-| `npm run dev`         | Start Node.js dev server with Vite hot module replacement |
-| `npm run build`       | Build production SPA client into `build/`                 |
-| `npm start`           | Start production Node.js server (`server/index.ts`)       |
-| `npm run dev:rust`    | Run the Rust backend in development mode                  |
-| `npm run build:rust`  | Build the release binary of the Rust backend (`backend/`) |
-| `npm run start:rust`  | Run the compiled Rust backend binary                      |
-| `npm run auth`        | Manage user passwords in `.zero-code/users.json`          |
-| `npm run typecheck`   | Typecheck with React Router typegen and TypeScript        |
-| `npm run lint`        | Run ESLint, Prettier, and TypeScript verifications        |
-| `npm run lint:fix`    | Automatically format and fix lint issues                  |
-| `npm run wf -- <cmd>` | Execute CLI workflow engine commands                      |
+| Script                  | Description                                              |
+| ----------------------- | -------------------------------------------------------- |
+| `npm run dev`           | Start Vite frontend dev server (proxies to Rust backend) |
+| `npm run dev:backend`   | Start Rust backend in development mode                   |
+| `npm run build`         | Build production SPA client and Rust release binary      |
+| `npm run build:client`  | Build production client SPA assets into `build/`         |
+| `npm run build:backend` | Compile optimized Rust backend binary (`backend/`)       |
+| `npm start`             | Launch compiled Rust backend server in release mode      |
+| `npm run auth`          | Manage user passwords in `.zero-code/users.json`         |
+| `npm run typecheck`     | Typecheck with React Router typegen and TypeScript       |
+| `npm run lint`          | Run ESLint, Prettier, and TypeScript verifications       |
+| `npm run lint:fix`      | Automatically format and fix lint issues                 |
+| `npm run wf -- <cmd>`   | Execute CLI workflow engine commands                     |
 
 ## CLI Usage
 
@@ -432,23 +430,15 @@ npm run wf -- rollback <workflow-id> <version-number>
 
 ## Deployment
 
-### Node.js Production Server
+### Production Server
 
 ```bash
 npm run build
 npm start
 ```
 
-`server/index.ts` serves static assets from `build/client/`, registers REST endpoints,
+The compiled binary serves static assets from `build/client/`, registers REST endpoints,
 and attaches `/ws/agent` and `/ws/terminal` WebSockets.
-
-### Rust Production Server
-
-```bash
-npm run build
-npm run build:rust
-./backend/target/release/zero-code-backend
-```
 
 ### Automated Deployment
 
@@ -472,7 +462,7 @@ server {
     server_name zero-code.example.com;
 
     location / {
-        proxy_pass http://127.0.0.1:3001;
+        proxy_pass http://127.0.0.1:3030;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -495,7 +485,7 @@ Contributions are welcome. Before submitting pull requests, please ensure:
 
 1. Code passes formatting and static checks: `npm run lint`.
 2. Client builds cleanly without errors: `npm run build`.
-3. If modifying Rust code in `backend/`, verify compilation with `cargo check --manifest-path backend/Cargo.toml`.
+3. Verify backend compilation with `cargo check --manifest-path backend/Cargo.toml`.
 4. Write clear, concise commit messages following conventional commit standards (`feat:`, `fix:`, `docs:`, `refactor:`).
 
 ## License
