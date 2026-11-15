@@ -13,6 +13,11 @@ git fetch --prune origin main
 git reset --hard origin/main
 npm ci --include=dev --no-audit --no-fund
 npm run build
+if command -v cargo >/dev/null 2>&1; then
+  cargo build --manifest-path backend/Cargo.toml --release
+elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+  "$HOME/.cargo/bin/cargo" build --manifest-path backend/Cargo.toml --release
+fi
 
 restart_unit() {
   if sudo -n systemctl restart "$UNIT" 2>/dev/null; then
