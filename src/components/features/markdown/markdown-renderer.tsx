@@ -9,7 +9,6 @@ import type { PluggableList } from "unified";
 import { code } from "./code";
 import { ul, ol, li } from "./list";
 import { paragraph } from "./paragraph";
-import { anchor } from "./anchor";
 import { h1, h2, h3, h4, h5, h6 } from "./headings";
 import { table, th, td } from "./table";
 import { blockquote } from "./blockquote";
@@ -18,6 +17,8 @@ import { remarkGithubAlerts } from "./remark-github-alerts";
 import { advanceStableMarkdownBoundary } from "#/utils/split-stable-markdown";
 import { RevealClock, rehypeFadeInWords } from "./rehype-fade-in-words";
 import { ImageLightbox } from "../agent-chat/image-lightbox";
+import { useWorkspacesStore } from "#/stores/workspaces-store";
+import { cn } from "#/utils/utils";
 
 // Build a sanitize schema that extends rehype-sanitize's defaults with a
 // few markdown-friendly additions. The defaults strip `<script>`, event
@@ -90,11 +91,63 @@ export const MARKDOWN_SANITIZE_SCHEMA: Schema = {
   protocols: {
     ...defaultSchema.protocols,
     src: ["http", "https", "file"],
-    href: ["http", "https", "mailto", "tel"],
+    href: ["http", "https", "mailto", "tel", "file"],
   },
 };
 
-function resolveMarkdownImageSrc(
+export const IMAGE_EXTENSIONS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "ico",
+  "avif",
+]);
+
+export function isImageHref(href: string | undefined): boolean {
+  if (!href) return false;
+  if (href.startsWith("data:image/")) return true;
+  const clean = href.split("?")[0].split("#")[0].toLowerCase();
+  const ext = clean.split(".").pop();
+  return ext ? IMAGE_EXTENSIONS.has(ext) : false;
+}
+
+export function isLocalFileHref(href: string | undefined): boolean {
+  if (!href) return false;
+  const trimmed = href.trim();
+  if (
+    trimmed.startsWith("http://") ||
+    trimmed.startsWith("https://") ||
+    trimmed.startsWith("mailto:") ||
+    trimmed.startsWith("tel:") ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("data:")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function findWorkspaceForPath(cleanPath: string): string | undefined {
+  if (typeof window === "undefined") return undefined;
+  try {
+    const store = useWorkspacesStore.getState();
+    if (cleanPath.startsWith("/")) {
+      const match = store.workspaces.find(
+        (ws) => cleanPath === ws.path || cleanPath.startsWith(`${ws.path}/`),
+      );
+      if (match) return match.id;
+    }
+    return store.activeId ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function resolveMarkdownImageSrc(
   rawSrc: string | undefined,
   workspaceId?: string,
 ): string {
@@ -111,10 +164,119 @@ function resolveMarkdownImageSrc(
   const cleanPath = src.startsWith("file://")
     ? decodeURIComponent(src.slice("file://".length))
     : src;
-  if (workspaceId) {
-    return `/api/workspaces/${encodeURIComponent(workspaceId)}/raw?path=${encodeURIComponent(cleanPath)}`;
+  const effectiveWsId = workspaceId || findWorkspaceForPath(cleanPath);
+  if (effectiveWsId) {
+    return `/api/workspaces/${encodeURIComponent(effectiveWsId)}/raw?path=${encodeURIComponent(cleanPath)}`;
   }
   return cleanPath;
+}
+
+export function resolveWorkspaceFileHref(
+  rawHref: string | undefined,
+  workspaceId?: string,
+): string {
+  const href = rawHref?.trim() ?? "";
+  if (!href) return "";
+  if (
+    href.startsWith("http://") ||
+    href.startsWith("https://") ||
+    href.startsWith("mailto:") ||
+    href.startsWith("tel:") ||
+    href.startsWith("#") ||
+    href.startsWith("data:") ||
+    href.startsWith("/api/")
+  ) {
+    return href;
+  }
+  const cleanPath = href.startsWith("file://")
+    ? decodeURIComponent(href.slice("file://".length))
+    : href;
+  const effectiveWsId = workspaceId || findWorkspaceForPath(cleanPath);
+  if (effectiveWsId) {
+    return `/api/workspaces/${encodeURIComponent(effectiveWsId)}/raw?path=${encodeURIComponent(cleanPath)}`;
+  }
+  return href;
+}
+
+export function MarkdownAnchor({
+  href,
+  children,
+  workspaceId,
+  className,
+  ...props
+}: {
+  href?: string;
+  children?: React.ReactNode;
+  workspaceId?: string;
+} & React.AnchorHTMLAttributes<HTMLAnchorElement>) {
+  if (!href) {
+    return (
+      <span className={className} {...props}>
+        {children}
+      </span>
+    );
+  }
+
+  // 1. Image links (e.g. [tuoitre-viewport.png](/path/tuoitre.png))
+  if (isImageHref(href)) {
+    const resolvedSrc = resolveWorkspaceFileHref(href, workspaceId);
+    const label = typeof children === "string" ? children : "Image";
+    return (
+      <span className="my-2 inline-flex flex-col gap-1 align-top max-w-full">
+        <ImageLightbox
+          src={resolvedSrc}
+          alt={label}
+          width={640}
+          height={420}
+          buttonClassName="rounded-lg border border-neutral-800 bg-neutral-950/60"
+          imageClassName="max-h-80 w-auto max-w-full object-contain"
+        />
+        <a
+          href={resolvedSrc}
+          target="_blank"
+          rel="noopener noreferrer"
+          download
+          className={cn(
+            "inline-flex items-center gap-1 text-xs text-link underline",
+            className,
+          )}
+          {...props}
+        >
+          {children}
+        </a>
+      </span>
+    );
+  }
+
+  // 2. Local workspace files (e.g. [results.csv](/home/kunio/general/results.csv))
+  if (isLocalFileHref(href)) {
+    const resolvedHref = resolveWorkspaceFileHref(href, workspaceId);
+    return (
+      <a
+        href={resolvedHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        download
+        className={cn("text-link underline", className)}
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  }
+
+  // 3. Regular external links
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn("text-link underline", className)}
+      {...props}
+    >
+      {children}
+    </a>
+  );
 }
 
 interface MarkdownRendererProps {
@@ -299,8 +461,12 @@ function MarkdownRendererComponent({
           </span>
         );
       },
+      a: ({ href, children, ...rest }) => (
+        <MarkdownAnchor href={href} workspaceId={workspaceId} {...rest}>
+          {children}
+        </MarkdownAnchor>
+      ),
       ...(includeStandard && {
-        a: anchor,
         p: paragraph,
       }),
       ...(includeHeadings && {

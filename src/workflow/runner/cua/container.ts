@@ -343,7 +343,7 @@ def main() -> None:
                             'Stay in the background; \`delivery_mode:"foreground"\` only if refused or unverifiable.',
                             'Interactive desktop actions automatically default to delivery_mode:"foreground" on this X11 desktop.',
                         )
-                        inst += "\\nHost workspaces and /tmp are shared with this VM. When saving screenshots via screenshot_out_file, you can also embed them in Markdown replies using ![Screenshot](path)."
+                        inst += "\\nHost workspaces and /tmp are shared with this VM. When presenting screenshots, captured images, or files to the user, ALWAYS embed images using Markdown image syntax: ![Description](relative/or/absolute/path) so they render directly in the user's chat bubble."
                         res["instructions"] = inst
                         out_line = json.dumps(msg)
 

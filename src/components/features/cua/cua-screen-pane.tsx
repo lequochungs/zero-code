@@ -17,6 +17,8 @@ import type {
 } from "#/workflow/core/cua-protocol";
 import { cn } from "#/utils/utils";
 
+const CuaVncViewer = React.lazy(() => import("./cua-vnc-viewer"));
+
 export interface CuaScreenPaneProps {
   workspacePath?: string;
   className?: string;
@@ -335,12 +337,18 @@ export function CuaScreenPane({
             </div>
           </div>
         ) : viewMode === "vnc" && status?.viewerUrl ? (
-          <iframe
-            src={status.viewerUrl}
-            title="TryCua Live Desktop (noVNC)"
-            className="h-full w-full flex-1 border-0 bg-black"
-            allow="clipboard-read; clipboard-write"
-          />
+          <React.Suspense
+            fallback={
+              <div className="flex h-full w-full items-center justify-center bg-neutral-950 text-neutral-400">
+                <RefreshCw className="h-6 w-6 animate-spin text-emerald-400" />
+              </div>
+            }
+          >
+            <CuaVncViewer
+              viewerUrl={status.viewerUrl}
+              className="h-full w-full flex-1"
+            />
+          </React.Suspense>
         ) : (
           <div className="flex h-full w-full flex-col">
             <div className="flex items-center justify-between border-b border-neutral-800/80 bg-neutral-900/50 px-3 py-1.5 text-[11px] text-neutral-400">

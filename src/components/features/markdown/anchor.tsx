@@ -1,20 +1,17 @@
 import React from "react";
 import { ExtraProps } from "react-markdown";
+import { MarkdownAnchor } from "./markdown-renderer";
 
 export function anchor({
   href,
   children,
+  ...rest
 }: React.ClassAttributes<HTMLAnchorElement> &
   React.AnchorHTMLAttributes<HTMLAnchorElement> &
   ExtraProps) {
   return (
-    <a
-      className="text-link underline"
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-    >
+    <MarkdownAnchor href={href} {...rest}>
       {children}
-    </a>
+    </MarkdownAnchor>
   );
 }

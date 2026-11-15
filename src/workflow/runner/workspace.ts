@@ -597,7 +597,7 @@ export function createWorkspaceHandler(options: WorkspaceHandlerOptions) {
           for (const candidate of candidates) {
             try {
               const info = await stat(candidate);
-              if (!info.isFile() || info.size > MAX_IMAGE_BYTES * 4) continue;
+              if (!info.isFile() || info.size > 50 * 1024 * 1024) continue;
               const ext = path.extname(candidate).slice(1).toLowerCase();
               const mime = IMAGE_MIME_TYPES[ext] ?? "application/octet-stream";
               const bytes = await readFile(candidate);

@@ -715,7 +715,7 @@ pub async fn workspace_action(
                 let Ok(meta) = fs::metadata(&candidate) else {
                     continue;
                 };
-                if !meta.is_file() || (meta.len() as usize) > MAX_IMAGE_BYTES * 4 {
+                if !meta.is_file() || (meta.len() as usize) > 50 * 1024 * 1024 {
                     continue;
                 }
                 let Ok(bytes) = fs::read(&candidate) else {
