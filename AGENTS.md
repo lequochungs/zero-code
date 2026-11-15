@@ -3,17 +3,29 @@
 ## General
 
 - This repository is the Zero Code workflow builder (React/TypeScript).
-- Sources live in `src/`; the workflow engine is `src/workflow/` (core TOML
-  model, SQLite store, runner) and the canvas UI is
+- Sources live in `src/`; the workflow engine is in `src/workflow/` (core TOML
+  model, SQLite store, runner), and the canvas UI is in
   `src/components/features/workflow/`.
+- A high-performance alternative backend written in Rust lives in `backend/`
+  (Axum + Tokio + `rusqlite`), providing full API and WebSocket parity.
 
 ## Verification commands
 
 - `npm run lint` (React Router typegen + `tsc` + ESLint + Prettier)
 - `npm run build`
+- `cargo check --manifest-path backend/Cargo.toml` (required when modifying Rust backend files in `backend/`)
 
 There is no test suite in this repository, so those two commands are the gate
 before committing.
+
+## Dual-backend architecture
+
+- Zero Code supports two backend runtimes sharing identical contracts:
+  1. **Node.js**: Embedded in Vite dev server via `workflow-engine-api` plugin
+     and standalone via `server/index.ts` (`node:sqlite`, `node:http`).
+  2. **Rust**: Axum-based server in `backend/` (`cargo run --manifest-path backend/Cargo.toml`).
+- When adding or modifying REST routes, WebSocket protocols, or configuration
+  keys, keep `src/workflow/runner/` and `backend/src/` in sync.
 
 ## Workflow engine notes
 
@@ -34,6 +46,29 @@ before committing.
   workspace-write, auto review, or full access.
 - `WORKFLOW_AGENT_SIMULATE=1` (or `provider = "simulate"` on an agent node)
   keeps a workflow run deterministic and offline.
+- Supported node types: `trigger`, `condition`, `action`, `llm`, `agent`,
+  `gate`, `wait`, `loop`, `parallel`, `subflow`, `code`, `const`, and `end`.
+- Connectors: `http`, `shell`, `github`, `linear`, `telegram`, and `cua`.
+
+## TryCua Desktop VM & Computer Use
+
+- Manages an isolated container (`zero-code-computer`) based on
+  `docker.io/trycua/xfce-cua` with `cua-driver` over Docker or Podman
+  (`src/workflow/runner/cua/container.ts` and `backend/src/cua.rs`).
+- Exposed via REST endpoints under `/api/cua/*`:
+  - `GET /api/cua/status`: Reports runtime engine (docker/podman), container
+    state, ports, problem hints, and VNC viewer connection info.
+  - `POST /api/cua/action`: Triggers `pull`, `start`, `stop`, `restart`, `remove`.
+  - `GET /api/cua/frame`: Returns direct JPEG screenshot frame for fallback viewing.
+  - `POST /api/cua/exec`: Runs commands inside the container via `docker exec`.
+- Agent nodes with `computer_use = "container"` automatically inject the
+  `trycua-desktop` MCP server into ACP sessions using the `zero-code-cua-mcp`
+  shim. The shim maps guest paths, forces foreground delivery for TigerVNC/X11,
+  and surfaces screenshot paths.
+- The desktop UI in `/chat` and `AgentConsoleDrawer` features an interactive
+  noVNC RFB canvas (`CuaVncViewer`) connecting to websockify on
+  `ZC_CUA_VIEWER_PORT` (default 6081) with clipboard sync, scaling, and
+  fallback to `CuaScreenPane`.
 
 ## Chat workspace notes
 
@@ -46,10 +81,13 @@ before committing.
   workspace id in `src/stores/chat-store.ts`, so switching workspaces keeps the
   other conversation (including a running turn) alive.
 - The panel is backed by read-only REST endpoints under `/api/workspaces/:id/*`
-  (`info`, `tree`, `files`, `file`, `git`, `diff`) in
+  (`info`, `tree`, `files`, `file`, `raw`, `git`, `diff`) in
   `src/workflow/runner/workspace.ts`, plus `GET/POST/PATCH/DELETE
 /api/workspaces`. Every relative path is resolved against that workspace;
   escapes are rejected and only text files are returned.
+- Raw files and images are served via `/api/workspaces/:id/raw` with proper
+  MIME types. Chat bubbles automatically render inline image thumbnails and
+  lightboxes for markdown file links pointing to images.
 - The terminal tab talks to `/ws/terminal`
   (`src/workflow/runner/terminal/socket.ts`), which hosts a real pty through a
   small Python `pty.fork` shim (no native addon). Resizes travel as control
