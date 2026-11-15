@@ -1,0 +1,251 @@
+import { useState } from "react";
+import {
+  Check,
+  ChevronRight,
+  Copy,
+  FileText,
+  Globe,
+  Loader2,
+  Pencil,
+  Search,
+  Sparkles,
+  SquareTerminal,
+  Trash2,
+  Wrench,
+  X,
+} from "lucide-react";
+import type { ChatEntry } from "#/stores/chat-store";
+import { cn } from "#/utils/utils";
+
+type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
+
+const KIND_ICONS: Record<string, typeof Wrench> = {
+  execute: SquareTerminal,
+  read: FileText,
+  edit: Pencil,
+  delete: Trash2,
+  move: FileText,
+  search: Search,
+  fetch: Globe,
+  think: Sparkles,
+};
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return "<1s";
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1000);
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+function durationOf(entry: ToolEntry): string | null {
+  const end = entry.endedAt;
+  if (!end) return null;
+  return formatDuration(Math.max(0, end - entry.startedAt));
+}
+
+function tailLines(text: string | undefined, count: number): string {
+  if (!text) return "";
+  const lines = text.replace(/\s+$/, "").split("\n");
+  return lines.slice(-count).join("\n");
+}
+
+function isRunning(status: string): boolean {
+  return status === "pending" || status === "in_progress";
+}
+
+/** Short, human name for a file path: the workspace-relative tail. */
+function shortPath(path: string): string {
+  const parts = path.split("/").filter(Boolean);
+  return parts.length > 2 ? `…/${parts.slice(-2).join("/")}` : path;
+}
+
+export function ToolCallRow({ entry }: { entry: ToolEntry }) {
+  const [open, setOpen] = useState(false);
+  const running = isRunning(entry.status);
+  const failed = entry.status === "failed" || (entry.exitCode ?? 0) !== 0;
+  const Icon = KIND_ICONS[entry.kindLabel ?? ""] ?? Wrench;
+  const label = entry.command ?? entry.title;
+  const duration = durationOf(entry);
+  const preview = running
+    ? tailLines(entry.output, 2)
+    : failed
+      ? tailLines(entry.output, 3)
+      : "";
+  const hasDetail = Boolean(
+    entry.output ||
+    entry.command ||
+    entry.diffs?.length ||
+    entry.paths?.length ||
+    entry.rawInput ||
+    entry.rawOutput,
+  );
+
+  return (
+    <li className="group" data-testid="chat-tool-call">
+      <button
+        type="button"
+        onClick={() => hasDetail && setOpen((value) => !value)}
+        aria-expanded={hasDetail ? open : undefined}
+        className={cn(
+          "flex w-full items-center gap-2 px-2.5 py-1 text-left text-[11px]",
+          hasDetail
+            ? "cursor-pointer hover:bg-neutral-800/50"
+            : "cursor-default",
+        )}
+      >
+        <Icon className="h-3 w-3 shrink-0 text-neutral-500" aria-hidden />
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate font-mono",
+            failed ? "text-rose-300" : "text-neutral-300",
+          )}
+          title={label}
+        >
+          {label}
+        </span>
+        {entry.kindLabel ? (
+          <span className="hidden shrink-0 rounded bg-neutral-800/70 px-1.5 py-0.5 text-[9px] tracking-wide text-neutral-500 uppercase sm:inline">
+            {entry.kindLabel}
+          </span>
+        ) : null}
+        {duration ? (
+          <span className="shrink-0 font-mono text-[10px] text-neutral-600">
+            {duration}
+          </span>
+        ) : null}
+        {running ? (
+          <Loader2
+            className="h-3 w-3 shrink-0 animate-spin text-amber-300"
+            aria-hidden
+          />
+        ) : failed ? (
+          <X className="h-3 w-3 shrink-0 text-rose-400" aria-hidden />
+        ) : (
+          <Check className="h-3 w-3 shrink-0 text-emerald-400" aria-hidden />
+        )}
+        {hasDetail ? (
+          <ChevronRight
+            className={cn(
+              "h-3 w-3 shrink-0 text-neutral-600 transition-transform",
+              open && "rotate-90",
+            )}
+            aria-hidden
+          />
+        ) : null}
+      </button>
+
+      {preview && !open ? (
+        <pre className="mx-2.5 mb-1 max-h-8 overflow-hidden font-mono text-[10px] leading-4 whitespace-pre-wrap text-neutral-500 opacity-80">
+          {preview}
+        </pre>
+      ) : null}
+
+      {open ? (
+        <div
+          data-testid="tool-call-detail"
+          className="mx-2.5 mb-1.5 rounded-md border border-neutral-800/80 bg-neutral-950/60"
+        >
+          {entry.command ? (
+            <div className="border-b border-neutral-800/60 px-2 py-1.5">
+              <p className="flex items-start gap-1.5 font-mono text-[11px] leading-4 text-neutral-200">
+                <span className="shrink-0 text-emerald-400">$</span>
+                <span className="min-w-0 break-all whitespace-pre-wrap">
+                  {entry.command}
+                </span>
+              </p>
+              {entry.cwd ? (
+                <p className="mt-0.5 truncate pl-3 font-mono text-[10px] text-neutral-600">
+                  {shortPath(entry.cwd)}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          {entry.diffs?.length ? (
+            <div className="border-b border-neutral-800/60">
+              {entry.diffs.map((diff) => (
+                <div key={diff.path} className="px-2 py-1.5">
+                  <p className="truncate font-mono text-[10px] text-neutral-500">
+                    {shortPath(diff.path)}
+                  </p>
+                  <pre className="mt-1 max-h-40 overflow-auto font-mono text-[10px] leading-4">
+                    {(diff.oldText ?? "")
+                      .split("\n")
+                      .filter(Boolean)
+                      .map((line, index) => (
+                        <div key={`old-${index}`} className="text-rose-400/80">
+                          - {line}
+                        </div>
+                      ))}
+                    {diff.newText
+                      .split("\n")
+                      .filter(Boolean)
+                      .map((line, index) => (
+                        <div
+                          key={`new-${index}`}
+                          className="text-emerald-400/80"
+                        >
+                          + {line}
+                        </div>
+                      ))}
+                  </pre>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          {entry.output ? (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(entry.output ?? "");
+                }}
+                aria-label="Copy output"
+                title="Copy output"
+                className="absolute top-1 right-1 cursor-pointer rounded p-0.5 text-neutral-600 hover:bg-neutral-800 hover:text-neutral-300"
+              >
+                <Copy className="h-3 w-3" />
+              </button>
+              <pre className="max-h-56 overflow-auto px-2 py-1.5 pr-6 font-mono text-[10px] leading-4 whitespace-pre-wrap text-neutral-400">
+                {entry.output}
+              </pre>
+            </div>
+          ) : null}
+
+          {entry.paths?.length ? (
+            <div className="flex flex-wrap gap-1 px-2 py-1.5">
+              {entry.paths.map((path) => (
+                <span
+                  key={path}
+                  title={path}
+                  className="max-w-full truncate rounded bg-neutral-900 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400"
+                >
+                  {shortPath(path)}
+                </span>
+              ))}
+            </div>
+          ) : null}
+
+          {!entry.command && !entry.output && !entry.diffs?.length ? (
+            <pre className="max-h-40 overflow-auto px-2 py-1.5 font-mono text-[10px] leading-4 whitespace-pre-wrap text-neutral-500">
+              {JSON.stringify(entry.rawInput ?? entry.rawOutput ?? {}, null, 2)}
+            </pre>
+          ) : null}
+
+          {typeof entry.exitCode === "number" ? (
+            <p
+              className={cn(
+                "border-t border-neutral-800/60 px-2 py-1 font-mono text-[10px]",
+                entry.exitCode === 0 ? "text-neutral-600" : "text-rose-400",
+              )}
+            >
+              exit {entry.exitCode}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </li>
+  );
+}

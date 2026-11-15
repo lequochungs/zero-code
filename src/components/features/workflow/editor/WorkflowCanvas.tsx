@@ -1,0 +1,645 @@
+import React, { useCallback, useMemo, useState } from "react";
+import {
+  ReactFlow,
+  Background,
+  Controls,
+  MiniMap,
+  addEdge,
+  useNodesState,
+  useEdgesState,
+  useReactFlow,
+  ReactFlowProvider,
+  BackgroundVariant,
+  Position,
+  type Connection,
+  type Edge,
+  type Node,
+} from "@xyflow/react";
+import "@xyflow/react/dist/style.css";
+import { workflowNodeTypes } from "../nodes";
+import { NodeCatalogDrawer } from "./NodeCatalogDrawer";
+import type {
+  Workflow,
+  WorkflowNode,
+  WorkflowEdge,
+} from "../../../../workflow/core/types";
+import {
+  Plus,
+  GitBranch,
+  Sparkles,
+  Code2,
+  Maximize2,
+  Minimize2,
+  Scan,
+} from "lucide-react";
+
+interface WorkflowCanvasProps {
+  workflow: Workflow;
+  onChangeWorkflow: (updated: Workflow) => void;
+  onSelectNode: (node: WorkflowNode | null) => void;
+  selectedNodeId?: string;
+}
+
+function WorkflowCanvasInner({
+  workflow,
+  onChangeWorkflow,
+  onSelectNode,
+  selectedNodeId,
+}: WorkflowCanvasProps) {
+  const { fitView, screenToFlowPosition } = useReactFlow();
+  const [isCompact, setIsCompact] = useState(true);
+  const [showCatalog, setShowCatalog] = useState(false);
+
+  // Convert workflow nodes to ReactFlow nodes
+  const initialNodes: Node[] = useMemo(() => {
+    return (workflow.nodes || []).map((node, index) => {
+      // In compact mode, compact horizontal spacing (~200px)
+      const stepSpacing = isCompact ? 200 : 320;
+      const defaultX = 80 + index * stepSpacing;
+      const defaultY = 160;
+      const x =
+        node.ui?.x && node.ui.x !== 100 && node.ui.x !== 80
+          ? node.ui.x
+          : defaultX;
+      const y = node.ui?.y ?? defaultY;
+
+      return {
+        id: node.id,
+        type: node.type,
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
+        position: { x, y },
+        data: {
+          ...(node as unknown as Record<string, unknown>),
+          _compact: isCompact,
+        },
+        selected: node.id === selectedNodeId,
+      };
+    });
+  }, [workflow.nodes, selectedNodeId, isCompact]);
+
+  // Convert workflow edges to styled smoothstep edges
+  const initialEdges: Edge[] = useMemo(() => {
+    return (workflow.edges || []).map((edge) => {
+      const isTrue = edge.when === "true" || edge.sourceHandle === "true";
+      const isFalse = edge.when === "false" || edge.sourceHandle === "false";
+
+      let strokeColor = "#64748b";
+      if (isTrue) strokeColor = "#10b981";
+      if (isFalse) strokeColor = "#f43f5e";
+
+      return {
+        id: `${edge.from}->${edge.to}`,
+        source: edge.from,
+        target: edge.to,
+        sourceHandle: edge.sourceHandle,
+        targetHandle: edge.targetHandle,
+        type: "smoothstep",
+        label: edge.when && edge.when !== "true" ? edge.when : undefined,
+        animated: true,
+        style: { stroke: strokeColor, strokeWidth: 2 },
+        labelStyle: { fill: "#94a3b8", fontSize: 10, fontFamily: "monospace" },
+        labelBgStyle: { fill: "#0f172a", fillOpacity: 0.85, rx: 4, ry: 4 },
+      };
+    });
+  }, [workflow.edges]);
+
+  const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
+  const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
+
+  // Sync ReactFlow internal state whenever workflow.nodes or workflow.edges change
+  React.useEffect(() => {
+    setNodes(initialNodes);
+  }, [initialNodes, setNodes]);
+
+  React.useEffect(() => {
+    setEdges(initialEdges);
+  }, [initialEdges, setEdges]);
+
+  // Handle node deletion (Delete / Backspace keyboard or UI)
+  const onNodesDelete = useCallback(
+    (deletedNodes: Node[]) => {
+      const deletedIds = new Set(deletedNodes.map((n) => n.id));
+      const remainingNodes = workflow.nodes.filter(
+        (n) => !deletedIds.has(n.id),
+      );
+      const remainingEdges = workflow.edges.filter(
+        (e) => !deletedIds.has(e.from) && !deletedIds.has(e.to),
+      );
+      onChangeWorkflow({
+        ...workflow,
+        nodes: remainingNodes,
+        edges: remainingEdges,
+      });
+      if (selectedNodeId && deletedIds.has(selectedNodeId)) {
+        onSelectNode(null);
+      }
+    },
+    [workflow, onChangeWorkflow, selectedNodeId, onSelectNode],
+  );
+
+  // Handle edge deletion
+  const onEdgesDelete = useCallback(
+    (deletedEdges: Edge[]) => {
+      const deletedKeys = new Set(
+        deletedEdges.map((e) => `${e.source}->${e.target}`),
+      );
+      const remainingEdges = workflow.edges.filter(
+        (e) => !deletedKeys.has(`${e.from}->${e.to}`),
+      );
+      onChangeWorkflow({
+        ...workflow,
+        edges: remainingEdges,
+      });
+    },
+    [workflow, onChangeWorkflow],
+  );
+
+  // Sync node position changes back to workflow
+  const handleNodeDragStop = useCallback(
+    (_: unknown, node: Node) => {
+      const updatedNodes = workflow.nodes.map((n) => {
+        if (n.id === node.id) {
+          return {
+            ...n,
+            ui: {
+              x: Math.round(node.position.x),
+              y: Math.round(node.position.y),
+            },
+          };
+        }
+        return n;
+      });
+      onChangeWorkflow({ ...workflow, nodes: updatedNodes });
+    },
+    [workflow, onChangeWorkflow],
+  );
+
+  // Connect new edge
+  const onConnect = useCallback(
+    (connection: Connection) => {
+      if (!connection.source || !connection.target) return;
+      const newEdge: WorkflowEdge = {
+        from: connection.source,
+        to: connection.target,
+        sourceHandle: connection.sourceHandle || undefined,
+        targetHandle: connection.targetHandle || undefined,
+      };
+      setEdges((eds) =>
+        addEdge({ ...connection, type: "smoothstep", animated: true }, eds),
+      );
+      onChangeWorkflow({
+        ...workflow,
+        edges: [...workflow.edges, newEdge],
+      });
+    },
+    [workflow, onChangeWorkflow, setEdges],
+  );
+
+  // Add new node from palette
+  const addNode = (type: WorkflowNode["type"]) => {
+    const id = `${type}_${Date.now().toString(36).slice(-4)}`;
+    const stepSpacing = isCompact ? 200 : 320;
+    const lastNode = workflow.nodes[workflow.nodes.length - 1];
+    const newX = lastNode?.ui?.x
+      ? lastNode.ui.x + stepSpacing
+      : 80 + workflow.nodes.length * stepSpacing;
+    const newY = lastNode?.ui?.y ?? 160;
+
+    let newNode: WorkflowNode;
+
+    switch (type) {
+      case "wait":
+        newNode = {
+          id,
+          type: "wait",
+          duration: "10s",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "loop":
+        newNode = {
+          id,
+          type: "loop",
+          over: "trigger.data.items",
+          as: "item",
+          max_iterations: 50,
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "subflow":
+        newNode = {
+          id,
+          type: "subflow",
+          workflow_id: "child-workflow",
+          version: "latest",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "parallel":
+        newNode = {
+          id,
+          type: "parallel",
+          branches: [["branch_1"], ["branch_2"]],
+          join: "all",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "const":
+        newNode = {
+          id,
+          type: "const",
+          values: {
+            threshold: 10,
+            target_env: "production",
+          },
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "code":
+        newNode = {
+          id,
+          type: "code",
+          language: "javascript",
+          code: "// Access inputs via $input, trigger, nodes\nconst { trigger } = $input;\nreturn {\n  processed: true,\n  timestamp: Date.now(),\n};",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "trigger":
+        newNode = {
+          id,
+          type: "trigger",
+          connector: "github",
+          event: "issues.opened",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "condition":
+        newNode = {
+          id,
+          type: "condition",
+          expr: "true",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "llm":
+        newNode = {
+          id,
+          type: "llm",
+          provider: "openai",
+          model: "gpt-4o-mini",
+          prompt:
+            "Tổng hợp thông tin sau thành 3 ý chính:\n{{ trigger.data.text }}",
+          system_prompt: "Bạn là biên tập viên tin tức súc tích, khách quan.",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "agent":
+        newNode = {
+          id,
+          type: "agent",
+          provider: "codex",
+          workspace: "worktree",
+          prompt: "Analyze the issue and fix the codebase...",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "action":
+        newNode = {
+          id,
+          type: "action",
+          connector: "github",
+          action: "pull_request.create",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "gate":
+        newNode = {
+          id,
+          type: "gate",
+          channel: "inbox",
+          prompt: "Approve deployment to production?",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "end":
+        newNode = {
+          id,
+          type: "end",
+          status: "success",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      default:
+        newNode = { id, type: "end", ui: { x: newX, y: newY } };
+    }
+
+    const updated = {
+      ...workflow,
+      nodes: [...workflow.nodes, newNode],
+    };
+    onChangeWorkflow(updated);
+    onSelectNode(newNode);
+  };
+
+  const onDragOver = useCallback((event: React.DragEvent) => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+  }, []);
+
+  const onDrop = useCallback(
+    (event: React.DragEvent) => {
+      console.log("[Canvas onDrop] triggered", event.dataTransfer?.types);
+      event.preventDefault();
+
+      const type = event.dataTransfer.getData(
+        "application/reactflow/type",
+      ) as WorkflowNode["type"];
+      if (!type) return;
+
+      const position = screenToFlowPosition({
+        x: event.clientX,
+        y: event.clientY,
+      });
+
+      const id = `${type}_${Date.now().toString(36).slice(-4)}`;
+      let newNode: WorkflowNode;
+
+      switch (type) {
+        case "const":
+          newNode = {
+            id,
+            type: "const",
+            values: { threshold: 10, target_env: "production" },
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "code":
+          newNode = {
+            id,
+            type: "code",
+            language: "javascript",
+            code: "// Access inputs via $input, trigger, nodes\nconst { trigger } = $input;\nreturn {\n  processed: true,\n  timestamp: Date.now(),\n};",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "trigger":
+          newNode = {
+            id,
+            type: "trigger",
+            connector: "github",
+            event: "issues.opened",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "condition":
+          newNode = {
+            id,
+            type: "condition",
+            expr: "true",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "agent":
+          newNode = {
+            id,
+            type: "agent",
+            provider: "codex",
+            workspace: "worktree",
+            prompt: "Analyze the issue and fix the codebase...",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "action":
+          newNode = {
+            id,
+            type: "action",
+            connector: "github",
+            action: "pull_request.create",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "gate":
+          newNode = {
+            id,
+            type: "gate",
+            channel: "inbox",
+            prompt: "Approve deployment to production?",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "wait":
+          newNode = {
+            id,
+            type: "wait",
+            duration: "10s",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "loop":
+          newNode = {
+            id,
+            type: "loop",
+            over: "trigger.data.items",
+            as: "item",
+            max_iterations: 50,
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "subflow":
+          newNode = {
+            id,
+            type: "subflow",
+            workflow_id: "child-workflow",
+            version: "latest",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "parallel":
+          newNode = {
+            id,
+            type: "parallel",
+            branches: [["branch_1"], ["branch_2"]],
+            join: "all",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "end":
+          newNode = {
+            id,
+            type: "end",
+            status: "success",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        default:
+          newNode = {
+            id,
+            type: "end",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+      }
+
+      onChangeWorkflow({
+        ...workflow,
+        nodes: [...workflow.nodes, newNode],
+      });
+      onSelectNode(newNode);
+      setShowCatalog(false);
+    },
+    [screenToFlowPosition, workflow, onChangeWorkflow, onSelectNode],
+  );
+
+  const handleFitView = () => {
+    fitView({ padding: 0.25, duration: 400 });
+  };
+
+  return (
+    <div className="relative h-full w-full bg-[#0a0a0c]">
+      {/* Clean n8n-Style Control Dock */}
+      <div className="absolute left-6 top-4 z-20 flex items-center gap-2 rounded-2xl border border-neutral-800/90 bg-neutral-900/95 p-1.5 shadow-2xl backdrop-blur-xl">
+        {/* Prominent Add Node Button */}
+        <button
+          type="button"
+          onClick={() => setShowCatalog(true)}
+          data-testid="palette-open-catalog"
+          className="flex items-center gap-2 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-sky-600/20 hover:bg-sky-500 transition-all hover:scale-[1.02]"
+        >
+          <Plus className="h-4 w-4" />
+          <span>Add Node</span>
+        </button>
+
+        <div className="h-5 w-px bg-neutral-800 my-auto" />
+
+        {/* Quick-add top 3 common nodes */}
+        <button
+          type="button"
+          onClick={() => addNode("code")}
+          onDragStart={(e) => {
+            e.dataTransfer.setData("application/reactflow/type", "code");
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          draggable
+          className="flex items-center gap-1.5 rounded-xl bg-neutral-800/80 px-2.5 py-1.5 text-xs font-medium text-neutral-300 hover:bg-neutral-700 hover:text-white transition-all"
+          title="Quick add Custom Script"
+        >
+          <Code2 className="h-3.5 w-3.5 text-amber-400" />
+          <span className="hidden sm:inline">Code</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => addNode("condition")}
+          onDragStart={(e) => {
+            e.dataTransfer.setData("application/reactflow/type", "condition");
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          draggable
+          className="flex items-center gap-1.5 rounded-xl bg-neutral-800/80 px-2.5 py-1.5 text-xs font-medium text-neutral-300 hover:bg-neutral-700 hover:text-white transition-all"
+          title="Quick add Condition"
+        >
+          <GitBranch className="h-3.5 w-3.5 text-amber-500" />
+          <span className="hidden sm:inline">Condition</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => addNode("agent")}
+          onDragStart={(e) => {
+            e.dataTransfer.setData("application/reactflow/type", "agent");
+            e.dataTransfer.effectAllowed = "move";
+          }}
+          draggable
+          className="flex items-center gap-1.5 rounded-xl bg-neutral-800/80 px-2.5 py-1.5 text-xs font-medium text-neutral-300 hover:bg-neutral-700 hover:text-white transition-all"
+          title="Quick add Agent"
+        >
+          <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+          <span className="hidden sm:inline">Agent</span>
+        </button>
+
+        <div className="h-5 w-px bg-neutral-800 my-auto" />
+
+        {/* View Switcher: Compact vs Detail */}
+        <button
+          type="button"
+          onClick={() => setIsCompact(!isCompact)}
+          className={`flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-semibold transition-all border ${
+            isCompact
+              ? "bg-sky-500/20 text-sky-400 border-sky-500/30"
+              : "bg-neutral-800 text-neutral-300 border-neutral-700 hover:bg-neutral-700"
+          }`}
+          title={
+            isCompact ? "Switch to Detailed View" : "Switch to Compact View"
+          }
+        >
+          {isCompact ? (
+            <Minimize2 className="h-3.5 w-3.5" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5" />
+          )}
+          <span>{isCompact ? "Compact" : "Detail"}</span>
+        </button>
+
+        {/* 1-Click Fit View */}
+        <button
+          type="button"
+          onClick={handleFitView}
+          className="flex items-center gap-1.5 rounded-xl border border-neutral-700 bg-neutral-800 px-2.5 py-1.5 text-xs font-semibold text-neutral-300 hover:bg-neutral-700 hover:text-white transition-all"
+          title="Fit whole workflow to screen"
+        >
+          <Scan className="h-3.5 w-3.5 text-sky-400" />
+          <span className="hidden sm:inline">Fit View</span>
+        </button>
+      </div>
+
+      <NodeCatalogDrawer
+        open={showCatalog}
+        onClose={() => setShowCatalog(false)}
+        onSelectType={(type) => addNode(type)}
+      />
+
+      {/* Modern ReactFlow Canvas */}
+      <ReactFlow
+        nodes={nodes}
+        edges={edges}
+        nodeTypes={workflowNodeTypes}
+        onNodesChange={onNodesChange}
+        onEdgesChange={onEdgesChange}
+        onNodesDelete={onNodesDelete}
+        onEdgesDelete={onEdgesDelete}
+        deleteKeyCode={["Backspace", "Delete"]}
+        onNodeDragStop={handleNodeDragStop}
+        onConnect={onConnect}
+        onNodeClick={(_, node) => {
+          const found = workflow.nodes.find((n) => n.id === node.id);
+          onSelectNode(found || null);
+        }}
+        onPaneClick={() => onSelectNode(null)}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+        fitView
+      >
+        <Background
+          variant={BackgroundVariant.Dots}
+          color="#334155"
+          gap={20}
+          size={1.2}
+        />
+        <Controls className="!border-neutral-800 !bg-neutral-900/90 !text-neutral-300 !rounded-xl !overflow-hidden shadow-2xl" />
+        <MiniMap
+          nodeColor="#6366f1"
+          maskColor="rgba(10, 10, 12, 0.85)"
+          className="!border-neutral-800 !bg-neutral-950 !rounded-xl shadow-2xl"
+        />
+      </ReactFlow>
+    </div>
+  );
+}
+
+export function WorkflowCanvas(props: WorkflowCanvasProps) {
+  return (
+    <ReactFlowProvider>
+      <WorkflowCanvasInner {...props} />
+    </ReactFlowProvider>
+  );
+}

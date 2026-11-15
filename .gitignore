@@ -1,0 +1,11 @@
+node_modules
+node_modules/
+build/
+dist/
+.env
+.envrc
+.react-router/
+workflows.db*
+.zero-code/
+*.tgz
+.DS_Store
