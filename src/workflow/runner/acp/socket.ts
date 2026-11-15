@@ -193,7 +193,7 @@ class AgentSocketSession {
     // Wire update events while start/load is running
     managedSession.subscribers.add(this.ws);
 
-    const cuaMcp = await resolveCuaMcpServer().catch(() => null);
+    const cuaMcp = await resolveCuaMcpServer(workingDir).catch(() => null);
     const client = await AcpClient.start({
       provider,
       cwd: workingDir,

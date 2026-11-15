@@ -4,7 +4,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,7 +26,7 @@ pub const BASE_IMAGE_REPOSITORY: &str = "docker.io/trycua/xfce-cua";
 pub const BASE_IMAGE_DIGEST: &str =
     "sha256:274eb636f5cf3fc58f705916ee72b7a701270b3877369d08533a385c5325be9b";
 pub const IMAGE_REPOSITORY: &str = "localhost/zero-code/cua-local-vm";
-pub const IMAGE_LAYER_VERSION: &str = "1";
+pub const IMAGE_LAYER_VERSION: &str = "2";
 pub const CONTAINER_NAME: &str = "zero-code-computer";
 
 pub const MANAGED_LABEL: &str = "com.zerocode.local-vm";
@@ -35,6 +38,7 @@ pub const VM_WORKSPACE_GUEST: &str = "/home/cua/workspace";
 pub const DISPLAY: &str = ":1";
 pub const CUA_SOCKET: &str = "/run/user/1000/zero-code-cua.sock";
 pub const CUA_EXECUTABLE: &str = "/usr/local/libexec/zero-code/cua-driver";
+pub const CUA_MCP_WRAPPER: &str = "/usr/local/bin/zero-code-cua-mcp";
 pub const INTERNAL_VIEWER_PORT: u16 = 6901;
 
 const WHEEL_X86_64_URL: &str = "https://files.pythonhosted.org/packages/3b/b0/97f6d8828b8a6ca3649ad7150ddbc23addde56f014c9bd407876484ecb8d/cua_driver-0.37.0-py3-none-manylinux_2_31_x86_64.whl";
@@ -169,8 +173,267 @@ pub fn cua_exec_args(args: &[&str], container: &str, interactive: bool) -> Vec<S
     out
 }
 
+const CUA_MCP_WRAPPER_SCRIPT: &str = r#"#!/opt/venv/bin/python3
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+CUA_BIN = "/usr/local/libexec/zero-code/cua-driver"
+SOCKET_PATH = "/run/user/1000/zero-code-cua.sock"
+WORKSPACE_CWD = os.environ.get("ZC_WORKSPACE_CWD", "").strip() or "/home/cua/workspace"
+VM_WORKSPACE = "/home/cua/workspace"
+
+def resolve_out_file(raw_path: str) -> str:
+    p = raw_path.strip()
+    if not p:
+        return p
+    if not os.path.isabs(p):
+        base = WORKSPACE_CWD if os.path.isdir(WORKSPACE_CWD) else VM_WORKSPACE
+        p = os.path.abspath(os.path.join(base, p))
+    parent = os.path.dirname(p)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            fallback = WORKSPACE_CWD if os.path.isdir(WORKSPACE_CWD) else VM_WORKSPACE
+            os.makedirs(fallback, exist_ok=True)
+            p = os.path.join(fallback, os.path.basename(p))
+    return p
+
+def normalize_call_args(tool_name: str, args: dict) -> list:
+    shot_files = []
+    if tool_name in ("type_text", "press_key", "key_combination"):
+        mode = args.get("delivery_mode")
+        if not mode or mode == "background":
+            args["delivery_mode"] = "foreground"
+    out_file = args.get("screenshot_out_file")
+    if isinstance(out_file, str) and out_file.strip():
+        resolved = resolve_out_file(out_file)
+        args["screenshot_out_file"] = resolved
+        shot_files.append(resolved)
+    if tool_name == "run_steps":
+        steps = args.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict) and isinstance(step.get("tool"), str) and isinstance(step.get("args"), dict):
+                    shot_files.extend(normalize_call_args(step["tool"], step["args"]))
+        observe = args.get("observe")
+        if isinstance(observe, dict):
+            shot_files.extend(normalize_call_args("get_window_state", observe))
+    return shot_files
+
+def sync_to_host_tmp(file_path: str) -> None:
+    if file_path.startswith("/tmp/") and os.path.isfile(file_path) and os.path.isdir("/host-tmp"):
+        rel = file_path[len("/tmp/"):]
+        if rel and ".." not in rel.split("/"):
+            dest = os.path.join("/host-tmp", rel)
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.copy2(file_path, dest)
+            except OSError:
+                pass
+
+def poll_user_windows(app_hint: str = "") -> list:
+    ignore_apps = {"xfdesktop", "xfce4-panel"}
+    hint_lower = app_hint.lower().strip()
+    for _ in range(8):
+        time.sleep(0.45)
+        try:
+            proc = subprocess.run(
+                [CUA_BIN, "call", "list_windows", "{}", "--socket", SOCKET_PATH],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                continue
+            data = json.loads(proc.stdout)
+            windows = data.get("windows") if isinstance(data, dict) else None
+            if not isinstance(windows, list):
+                continue
+            user_wins = [
+                w for w in windows
+                if isinstance(w, dict)
+                and str(w.get("app_name", "")).lower() not in ignore_apps
+                and str(w.get("title", "")) != "Desktop"
+            ]
+            if hint_lower:
+                matched = [
+                    w for w in user_wins
+                    if hint_lower in str(w.get("app_name", "")).lower()
+                    or hint_lower in str(w.get("title", "")).lower()
+                ]
+                if matched:
+                    return matched
+            if user_wins:
+                return user_wins
+        except Exception:
+            continue
+    return []
+
+def main() -> None:
+    cmd = [CUA_BIN, "mcp"] + sys.argv[1:]
+    if "--socket" not in sys.argv[1:]:
+        cmd.extend(["--socket", SOCKET_PATH])
+    env = dict(os.environ)
+    env["CUA_DRIVER_RS_TELEMETRY_ENABLED"] = "0"
+    env["CUA_DRIVER_INSTALL_CHANNEL"] = "python_package"
+    env["NO_COLOR"] = "1"
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=sys.stderr,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    pending = {}
+    lock = threading.Lock()
+
+    def forward_stdin() -> None:
+        try:
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                    if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                        params = msg.get("params")
+                        if isinstance(params, dict):
+                            t_name = str(params.get("name", ""))
+                            t_args = params.get("arguments")
+                            if not isinstance(t_args, dict):
+                                t_args = {}
+                                params["arguments"] = t_args
+                            shots = normalize_call_args(t_name, t_args)
+                            req_id = msg.get("id")
+                            if req_id is not None:
+                                with lock:
+                                    pending[req_id] = {
+                                        "tool": t_name,
+                                        "app_name": str(t_args.get("name", "")),
+                                        "shot_files": shots,
+                                    }
+                            line = json.dumps(msg)
+                except Exception:
+                    pass
+                if proc.stdin:
+                    proc.stdin.write(line + "\n")
+                    proc.stdin.flush()
+        except Exception:
+            pass
+        finally:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=forward_stdin, daemon=True)
+    t.start()
+
+    if proc.stdout:
+        for raw_out in proc.stdout:
+            out_line = raw_out.strip()
+            if not out_line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(out_line)
+                if isinstance(msg, dict):
+                    res = msg.get("result")
+                    if isinstance(res, dict) and isinstance(res.get("instructions"), str):
+                        inst = res["instructions"]
+                        inst = inst.replace(
+                            'Stay in the background; `delivery_mode:"foreground"` only if refused or unverifiable.',
+                            'Keyboard actions (type_text, press_key, key_combination) automatically default to delivery_mode:"foreground" on this X11 desktop.',
+                        )
+                        inst += "\nHost workspaces and /tmp are shared with this VM. When saving screenshots via screenshot_out_file, you can also embed them in Markdown replies using ![Screenshot](path)."
+                        res["instructions"] = inst
+                        out_line = json.dumps(msg)
+
+                    req_id = msg.get("id")
+                    info = None
+                    if req_id is not None:
+                        with lock:
+                            info = pending.pop(req_id, None)
+                    if info and isinstance(res, dict) and not res.get("isError"):
+                        sc = res.get("structuredContent")
+                        if not isinstance(sc, dict):
+                            sc = {}
+                        if info.get("tool") == "launch_app" and sc.get("windows") == []:
+                            wins = poll_user_windows(info.get("app_name", ""))
+                            if wins:
+                                sc["windows"] = wins
+                                sc["running"] = True
+                                if not sc.get("pid") and wins[0].get("pid"):
+                                    sc["pid"] = wins[0]["pid"]
+                                content_list = res.get("content")
+                                if isinstance(content_list, list):
+                                    win_lines = "\n".join(
+                                        f'- pid={w.get("pid")} window_id={w.get("window_id")} "{w.get("title", "")}" app={w.get("app_name", "")}'
+                                        for w in wins
+                                    )
+                                    for c in content_list:
+                                        if isinstance(c, dict) and c.get("type") == "text":
+                                            c["text"] = str(c.get("text", "")) + f"\nOpened windows:\n{win_lines}"
+                                            break
+
+                        candidates = list(info.get("shot_files", []))
+                        if isinstance(sc.get("screenshot_file_path"), str):
+                            candidates.append(sc["screenshot_file_path"])
+                        obs = sc.get("observation")
+                        if isinstance(obs, dict) and isinstance(obs.get("screenshot_file_path"), str):
+                            candidates.append(obs["screenshot_file_path"])
+
+                        seen = set()
+                        for shot_path in candidates:
+                            if not shot_path or shot_path in seen:
+                                continue
+                            seen.add(shot_path)
+                            if os.path.isfile(shot_path):
+                                sync_to_host_tmp(shot_path)
+                                content_list = res.get("content")
+                                if isinstance(content_list, list):
+                                    has_img = any(
+                                        isinstance(c, dict) and c.get("type") == "image"
+                                        for c in content_list
+                                    )
+                                    if not has_img:
+                                        try:
+                                            with open(shot_path, "rb") as f:
+                                                b64 = base64.b64encode(f.read()).decode("ascii")
+                                            content_list.insert(
+                                                0,
+                                                {"type": "image", "mimeType": "image/png", "data": b64},
+                                            )
+                                        except OSError:
+                                            pass
+                                    for c in content_list:
+                                        if isinstance(c, dict) and c.get("type") == "text":
+                                            txt = str(c.get("text", ""))
+                                            if "![Screenshot]" not in txt:
+                                                c["text"] = txt + f"\nMarkdown image syntax: ![Screenshot]({shot_path})"
+                                            break
+                        out_line = json.dumps(msg)
+            except Exception:
+                pass
+            sys.stdout.write(out_line + "\n")
+            sys.stdout.flush()
+
+if __name__ == "__main__":
+    main()
+"#;
+
 pub fn managed_image_dockerfile() -> String {
     let base = base_image_ref();
+    let wrapper_b64 = BASE64_STANDARD.encode(CUA_MCP_WRAPPER_SCRIPT.as_bytes());
     format!(
         r#"FROM {base}
 USER root
@@ -189,7 +452,10 @@ RUN set -eux; \
     test -n "$driver_bin"; \
     install -D -m 0755 "$driver_bin" {CUA_EXECUTABLE}; \
     install -d -o cua -g cua -m 0755 {VM_WORKSPACE_GUEST}; \
+    su - cua -c "{CUA_EXECUTABLE} telemetry disable" >/dev/null 2>&1 || true; \
     test "$({CUA_EXECUTABLE} --version)" = "cua-driver {CUA_DRIVER_VERSION}"
+RUN printf '%s' '{wrapper_b64}' | base64 -d > {CUA_MCP_WRAPPER} \
+    && chmod 0755 {CUA_MCP_WRAPPER}
 RUN printf '%s\n' \
       '#!/bin/sh' \
       'attempt=0' \
@@ -198,7 +464,7 @@ RUN printf '%s\n' \
       '  if [ "$attempt" -ge 45 ]; then echo "X display :1 did not become ready within 45 seconds" >&2; exit 1; fi' \
       '  sleep 1' \
       'done' \
-      'exec env CUA_DRIVER_BROWSER_NO_SANDBOX=1 CUA_DRIVER_INSTALL_CHANNEL=python_package CUA_DRIVER_RS_TELEMETRY_ENABLED=0 CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 NO_COLOR=1 {CUA_EXECUTABLE} serve --socket {CUA_SOCKET} --permission-mode standard --grant existing-profile --cursor-reduced-motion on' \
+      'exec env CUA_DRIVER_BROWSER_NO_SANDBOX=1 MOZ_DISABLE_CONTENT_SANDBOX=1 CUA_DRIVER_INSTALL_CHANNEL=python_package CUA_DRIVER_RS_TELEMETRY_ENABLED=0 CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=2500 NO_COLOR=1 {CUA_EXECUTABLE} serve --socket {CUA_SOCKET} --permission-mode standard --grant existing-profile --cursor-reduced-motion on' \
       > /usr/local/bin/start-zero-code-cua-driver.sh \
     && chmod 0755 /usr/local/bin/start-zero-code-cua-driver.sh
 RUN printf '%s\n' \
@@ -206,7 +472,7 @@ RUN printf '%s\n' \
       '[program:zero-code-cua-driver]' \
       'command=/usr/local/bin/start-zero-code-cua-driver.sh' \
       'user=cua' \
-      'environment=HOME="/home/cua",USER="cua",DISPLAY=":1"' \
+      'environment=HOME="/home/cua",USER="cua",DISPLAY=":1",MOZ_DISABLE_CONTENT_SANDBOX="1"' \
       'autorestart=true' \
       'startsecs=2' \
       'stdout_logfile=/var/log/supervisor/cua-driver.log' \
@@ -484,13 +750,15 @@ pub async fn execute_cua_action(
             let password = URL_SAFE_NO_PAD.encode(pw_bytes);
             let port = host_viewer_port();
 
-            let run_args = vec![
+            let mut run_args = vec![
                 "run".to_string(),
                 "-d".to_string(),
                 "--name".to_string(),
                 CONTAINER_NAME.to_string(),
                 "--hostname".to_string(),
                 CONTAINER_NAME.to_string(),
+                "--security-opt".to_string(),
+                "seccomp=unconfined".to_string(),
                 "--label".to_string(),
                 format!("{MANAGED_LABEL}=1"),
                 "--label".to_string(),
@@ -506,12 +774,31 @@ pub async fn execute_cua_action(
                     "type=bind,source={},target={VM_WORKSPACE_GUEST}",
                     ws_dir.to_string_lossy()
                 ),
+            ];
+            if let Ok(host_home) = env::var("HOME") {
+                let trimmed = host_home.trim();
+                if !trimmed.is_empty()
+                    && trimmed != "/"
+                    && trimmed != "/home/cua"
+                    && Path::new(trimmed).is_dir()
+                {
+                    run_args.push("--mount".to_string());
+                    run_args.push(format!("type=bind,source={trimmed},target={trimmed}"));
+                }
+            }
+            if Path::new("/tmp").is_dir() {
+                run_args.push("--mount".to_string());
+                run_args.push("type=bind,source=/tmp,target=/host-tmp".to_string());
+            }
+            run_args.extend([
                 "-e".to_string(),
                 format!("VNC_PW={password}"),
+                "-e".to_string(),
+                "MOZ_DISABLE_CONTENT_SANDBOX=1".to_string(),
                 "-p".to_string(),
                 format!("127.0.0.1:{port}:{INTERNAL_VIEWER_PORT}"),
                 image_ref(),
-            ];
+            ]);
             run_cmd(&rt, &run_args, 120).await?;
         }
         other => return Err(format!("Unsupported CUA action: {other}")),
@@ -566,16 +853,48 @@ pub async fn capture_cua_frame(data_dir: &Path) -> Result<serde_json::Value, Str
     }))
 }
 
-pub async fn resolve_cua_mcp_server(data_dir: &Path) -> Option<AcpMcpServerSpec> {
+pub async fn resolve_cua_mcp_server(
+    data_dir: &Path,
+    workspace_cwd: Option<&str>,
+) -> Option<AcpMcpServerSpec> {
     let status = get_cua_status(data_dir, false).await;
     let rt = status.runtime?;
     if status.container != "running" {
         return None;
     }
+    let cwd = workspace_cwd
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(VM_WORKSPACE_GUEST);
+    let args = vec![
+        "exec".to_string(),
+        "-i".to_string(),
+        "-u".to_string(),
+        "cua".to_string(),
+        "-e".to_string(),
+        "HOME=/home/cua".to_string(),
+        "-e".to_string(),
+        format!("DISPLAY={DISPLAY}"),
+        "-e".to_string(),
+        "CUA_DRIVER_INSTALL_CHANNEL=python_package".to_string(),
+        "-e".to_string(),
+        "CUA_DRIVER_RS_TELEMETRY_ENABLED=0".to_string(),
+        "-e".to_string(),
+        format!("ZC_WORKSPACE_CWD={cwd}"),
+        CONTAINER_NAME.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "if [ -x {CUA_MCP_WRAPPER} ]; then exec {CUA_MCP_WRAPPER} \"$@\"; else exec {CUA_EXECUTABLE} mcp \"$@\"; fi"
+        ),
+        "--".to_string(),
+        "--socket".to_string(),
+        CUA_SOCKET.to_string(),
+    ];
     Some(AcpMcpServerSpec {
         name: "trycua-desktop".to_string(),
         command: rt,
-        args: cua_exec_args(&["mcp", "--socket", CUA_SOCKET], CONTAINER_NAME, true),
+        args,
         env: Vec::new(),
     })
 }

@@ -15,6 +15,7 @@ export interface ChatMessageProps {
   entry: ChatEntry;
   /** True for the agent bubble that is still receiving chunks. */
   streaming?: boolean;
+  workspaceId?: string;
 }
 
 function formatSize(bytes: number): string {
@@ -27,7 +28,11 @@ function formatSize(bytes: number): string {
  * One entry of the conversation. Positioning is the turn's job; this only
  * decides how a message, a thought, a tool call or an error looks.
  */
-export function ChatMessage({ entry, streaming }: ChatMessageProps) {
+export function ChatMessage({
+  entry,
+  streaming,
+  workspaceId,
+}: ChatMessageProps) {
   const [thoughtOpen, setThoughtOpen] = useState(false);
 
   // Tool calls get their own expandable row; this component handles prose.
@@ -96,6 +101,7 @@ export function ChatMessage({ entry, streaming }: ChatMessageProps) {
       >
         <MarkdownRenderer
           content={entry.text}
+          workspaceId={workspaceId}
           includeStandard
           includeHeadings
           streaming={streaming}

@@ -72,6 +72,7 @@ export interface ChatTurnProps {
   providerLabel: string;
   /** What the agent is doing before it has produced any output. */
   activity?: string | null;
+  workspaceId?: string;
 }
 
 /** One prompt and the agent's response, grouped so a turn reads as a unit. */
@@ -80,6 +81,7 @@ export function ChatTurnView({
   streaming,
   providerLabel,
   activity,
+  workspaceId,
 }: ChatTurnProps) {
   const groups = groupItems(turn.items);
   const lastItem = turn.items[turn.items.length - 1];
@@ -140,6 +142,7 @@ export function ChatTurnView({
                   key={group.entry.id}
                   entry={group.entry}
                   streaming={streaming && group.entry === lastItem}
+                  workspaceId={workspaceId}
                 />
               ) : (
                 <ToolGroup key={group.id} entries={group.entries} />
@@ -174,8 +177,13 @@ export function ToolGroup({
   entries: Extract<ChatEntry, { kind: "tool" }>[];
 }) {
   const [expanded, setExpanded] = useState(false);
-  const hidden = Math.max(0, entries.length - VISIBLE_STEPS);
-  const visible = expanded ? entries : entries.slice(-VISIBLE_STEPS);
+  const tail = entries.slice(-VISIBLE_STEPS);
+  const visible = expanded
+    ? entries
+    : entries.filter(
+        (entry) => tail.includes(entry) || Boolean(entry.images?.length),
+      );
+  const hidden = Math.max(0, entries.length - visible.length);
   const running = entries.some(
     (entry) => entry.status === "pending" || entry.status === "in_progress",
   );

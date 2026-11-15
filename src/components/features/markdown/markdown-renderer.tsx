@@ -17,6 +17,7 @@ import { hr } from "./horizontal-rule";
 import { remarkGithubAlerts } from "./remark-github-alerts";
 import { advanceStableMarkdownBoundary } from "#/utils/split-stable-markdown";
 import { RevealClock, rehypeFadeInWords } from "./rehype-fade-in-words";
+import { ImageLightbox } from "../agent-chat/image-lightbox";
 
 // Build a sanitize schema that extends rehype-sanitize's defaults with a
 // few markdown-friendly additions. The defaults strip `<script>`, event
@@ -88,10 +89,33 @@ export const MARKDOWN_SANITIZE_SCHEMA: Schema = {
   ],
   protocols: {
     ...defaultSchema.protocols,
-    src: ["http", "https"],
+    src: ["http", "https", "file"],
     href: ["http", "https", "mailto", "tel"],
   },
 };
+
+function resolveMarkdownImageSrc(
+  rawSrc: string | undefined,
+  workspaceId?: string,
+): string {
+  const src = rawSrc?.trim() ?? "";
+  if (!src) return "";
+  if (
+    src.startsWith("http://") ||
+    src.startsWith("https://") ||
+    src.startsWith("data:image/") ||
+    src.startsWith("/api/")
+  ) {
+    return src;
+  }
+  const cleanPath = src.startsWith("file://")
+    ? decodeURIComponent(src.slice("file://".length))
+    : src;
+  if (workspaceId) {
+    return `/api/workspaces/${encodeURIComponent(workspaceId)}/raw?path=${encodeURIComponent(cleanPath)}`;
+  }
+  return cleanPath;
+}
 
 interface MarkdownRendererProps {
   /**
@@ -99,6 +123,10 @@ interface MarkdownRendererProps {
    */
   children?: string;
   content?: string;
+  /**
+   * Workspace ID used to resolve workspace-relative or local file paths on `<img>`.
+   */
+  workspaceId?: string;
   /**
    * Additional or override components for markdown elements.
    * Default components (code, ul, ol) are always included unless overridden.
@@ -235,6 +263,7 @@ function useStreamedMarkdownBlocks(text: string, streaming: boolean) {
 function MarkdownRendererComponent({
   children,
   content,
+  workspaceId,
   components: customComponents,
   includeStandard = false,
   includeHeadings = false,
@@ -254,6 +283,22 @@ function MarkdownRendererComponent({
       th,
       td,
       blockquote,
+      img: ({ src, alt }) => {
+        const resolved = resolveMarkdownImageSrc(src, workspaceId);
+        if (!resolved) return null;
+        return (
+          <span className="my-2 inline-block max-w-full">
+            <ImageLightbox
+              src={resolved}
+              alt={alt || "Image"}
+              width={640}
+              height={420}
+              buttonClassName="rounded-lg border border-neutral-800 bg-neutral-950/60"
+              imageClassName="max-h-80 w-auto max-w-full object-contain"
+            />
+          </span>
+        );
+      },
       ...(includeStandard && {
         a: anchor,
         p: paragraph,
@@ -268,7 +313,7 @@ function MarkdownRendererComponent({
       }),
       ...customComponents, // Custom components override defaults
     }),
-    [customComponents, includeStandard, includeHeadings],
+    [customComponents, includeStandard, includeHeadings, workspaceId],
   );
 
   const { blocks, clock } = useStreamedMarkdownBlocks(

@@ -416,6 +416,7 @@ export function AgentChatPanel({
                 streaming={turn.id === streamingTurnId}
                 providerLabel={providerLabel(provider)}
                 activity={session?.activity}
+                workspaceId={workspace.id}
               />
             ))}
 

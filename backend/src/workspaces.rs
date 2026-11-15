@@ -1,6 +1,7 @@
 use axum::{
+    body::Body,
     extract::{Path as AxumPath, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
     Json,
 };
@@ -216,11 +217,20 @@ fn git_branch(root: &str) -> Option<String> {
 }
 
 fn resolve_inside_root(root: &Path, requested: &str) -> Option<PathBuf> {
-    let clean = requested.trim_start_matches('/');
-    let candidate = if clean.is_empty() || clean == "." {
+    let root_str = root.to_string_lossy();
+    let stripped = requested
+        .strip_prefix("file://")
+        .unwrap_or(requested)
+        .trim();
+    let rel_part = if let Some(after_root) = stripped.strip_prefix(root_str.as_ref()) {
+        after_root.trim_start_matches('/')
+    } else {
+        stripped.trim_start_matches('/')
+    };
+    let candidate = if rel_part.is_empty() || rel_part == "." {
         root.to_path_buf()
     } else {
-        root.join(clean)
+        root.join(rel_part)
     };
     let mut normalized = PathBuf::new();
     for comp in candidate.components() {
@@ -658,6 +668,89 @@ pub async fn workspace_action(
                 "kind": "text",
             }))
             .into_response()
+        }
+
+        "raw" => {
+            let raw_input = q.path.unwrap_or_default();
+            let req_path = raw_input
+                .trim()
+                .strip_prefix("file://")
+                .unwrap_or(raw_input.trim())
+                .to_string();
+            if req_path.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Missing path" })),
+                )
+                    .into_response();
+            }
+
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(in_root) = resolve_inside_root(&root, &req_path) {
+                candidates.push(in_root);
+            }
+            if let Some(after_vm) = req_path.strip_prefix("/home/cua/workspace/") {
+                let vm_home = state.data_dir.join("vm-home");
+                if let Some(in_vm) = resolve_inside_root(&vm_home, after_vm) {
+                    candidates.push(in_vm);
+                }
+            }
+            if let Some(after_tmp) = req_path.strip_prefix("/tmp/") {
+                let ext = Path::new(after_tmp)
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let is_img = matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif"
+                );
+                if is_img {
+                    if let Some(in_tmp) = resolve_inside_root(Path::new("/tmp"), after_tmp) {
+                        candidates.push(in_tmp);
+                    }
+                }
+            }
+
+            for candidate in candidates {
+                let Ok(meta) = fs::metadata(&candidate) else {
+                    continue;
+                };
+                if !meta.is_file() || (meta.len() as usize) > MAX_IMAGE_BYTES * 4 {
+                    continue;
+                }
+                let Ok(bytes) = fs::read(&candidate) else {
+                    continue;
+                };
+                let ext = candidate
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let mime = match ext.as_str() {
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "gif" => "image/gif",
+                    "webp" => "image/webp",
+                    "bmp" => "image/bmp",
+                    "ico" => "image/x-icon",
+                    "avif" => "image/avif",
+                    "svg" => "image/svg+xml",
+                    _ => "application/octet-stream",
+                };
+                if let Ok(res) = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::CACHE_CONTROL, "no-cache")
+                    .body(Body::from(bytes))
+                {
+                    return res;
+                }
+            }
+
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "File not found" })),
+            )
+                .into_response()
         }
 
         "git" => {

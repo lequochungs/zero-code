@@ -50,7 +50,10 @@ export interface WorkspaceEntry {
 
 /** Resolve a workspace-relative path, refusing escapes above the root. */
 function resolveInsideRoot(root: string, requested: string): string | null {
-  const target = path.resolve(root, requested || ".");
+  const clean = requested.startsWith(root)
+    ? requested.slice(root.length).replace(/^\/+/, "")
+    : requested.replace(/^\/+/, "");
+  const target = path.resolve(root, clean || ".");
   const relative = path.relative(root, target);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return null;
   return target;
@@ -357,7 +360,7 @@ async function readJsonBody(
 }
 
 const ROUTE =
-  /^\/api\/workspaces(?:\/([^/]+))?(?:\/(info|tree|files|file|git|diff))?$/;
+  /^\/api\/workspaces(?:\/([^/]+))?(?:\/(info|tree|files|file|raw|git|diff))?$/;
 
 /**
  * Workspace API: the persisted list plus per-workspace reads.
@@ -556,6 +559,59 @@ export function createWorkspaceHandler(options: WorkspaceHandlerOptions) {
             url.searchParams.get("path") ?? "",
           );
           send(file.status, file.body);
+          return true;
+        }
+
+        case "raw": {
+          const rawParam = (url.searchParams.get("path") ?? "")
+            .trim()
+            .replace(/^file:\/\//i, "");
+          if (!rawParam) {
+            send(400, { error: "Missing path" });
+            return true;
+          }
+          const candidates: string[] = [];
+          const inRoot = resolveInsideRoot(root, rawParam);
+          if (inRoot) candidates.push(inRoot);
+          if (rawParam.startsWith("/home/cua/workspace/")) {
+            const vmHome = path.resolve(
+              process.env.ZC_DATA_DIR ?? path.join(process.cwd(), ".zero-code"),
+              "vm-home",
+            );
+            const inVm = resolveInsideRoot(
+              vmHome,
+              rawParam.slice("/home/cua/workspace/".length),
+            );
+            if (inVm) candidates.push(inVm);
+          }
+          if (rawParam.startsWith("/tmp/")) {
+            const ext = path.extname(rawParam).slice(1).toLowerCase();
+            if (IMAGE_MIME_TYPES[ext]) {
+              const inTmp = resolveInsideRoot(
+                "/tmp",
+                rawParam.slice("/tmp/".length),
+              );
+              if (inTmp) candidates.push(inTmp);
+            }
+          }
+          for (const candidate of candidates) {
+            try {
+              const info = await stat(candidate);
+              if (!info.isFile() || info.size > MAX_IMAGE_BYTES * 4) continue;
+              const ext = path.extname(candidate).slice(1).toLowerCase();
+              const mime = IMAGE_MIME_TYPES[ext] ?? "application/octet-stream";
+              const bytes = await readFile(candidate);
+              res.writeHead(200, {
+                "Content-Type": mime,
+                "Cache-Control": "no-cache",
+              });
+              res.end(bytes);
+              return true;
+            } catch {
+              continue;
+            }
+          }
+          send(404, { error: "File not found" });
           return true;
         }
 

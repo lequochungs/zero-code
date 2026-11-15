@@ -17,6 +17,11 @@ export interface ToolDiff {
   newText: string;
 }
 
+export interface ToolImage {
+  mimeType: string;
+  dataUrl: string;
+}
+
 /** What the transcript keeps after sending: metadata plus an image preview. */
 export interface ChatAttachment {
   id: string;
@@ -53,6 +58,8 @@ export type ChatEntry =
       /** Files the call touched. */
       paths?: string[];
       diffs?: ToolDiff[];
+      /** Images returned by MCP or tool content blocks. */
+      images?: ToolImage[];
       rawInput?: unknown;
       rawOutput?: unknown;
       startedAt: number;
@@ -320,8 +327,71 @@ interface ToolPatch {
   exitCode?: number | null;
   paths?: string[];
   diffs?: ToolDiff[];
+  images?: ToolImage[];
   rawInput?: unknown;
   rawOutput?: unknown;
+}
+
+function extractToolBlocks(
+  blocks: unknown[],
+  texts: string[],
+  images: ToolImage[],
+  diffs: ToolDiff[],
+): void {
+  for (const block of blocks) {
+    const record = asRecord(block);
+    if (!record) continue;
+    if (record.type === "diff" && typeof record.path === "string") {
+      diffs.push({
+        path: record.path,
+        oldText:
+          typeof record.oldText === "string" ? record.oldText : undefined,
+        newText: typeof record.newText === "string" ? record.newText : "",
+      });
+      continue;
+    }
+    if (record.type === "content") {
+      const inner = asRecord(record.content);
+      if (inner) {
+        extractToolBlocks([inner], texts, images, diffs);
+      }
+      continue;
+    }
+    if (
+      record.type === "image" &&
+      typeof record.data === "string" &&
+      record.data
+    ) {
+      const mimeType =
+        typeof record.mimeType === "string" && record.mimeType
+          ? record.mimeType
+          : "image/png";
+      const dataUrl = record.data.startsWith("data:")
+        ? record.data
+        : `data:${mimeType};base64,${record.data}`;
+      if (!images.some((img) => img.dataUrl === dataUrl)) {
+        images.push({ mimeType, dataUrl });
+      }
+      continue;
+    }
+    if (record.type === "text" && typeof record.text === "string") {
+      const trimmed = record.text.trim();
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        try {
+          const parsed = asRecord(JSON.parse(trimmed));
+          if (parsed && Array.isArray(parsed.content)) {
+            extractToolBlocks(parsed.content, texts, images, diffs);
+            continue;
+          }
+        } catch {
+          // Normal text that happens to start with `{`
+        }
+      }
+      if (trimmed && !texts.includes(record.text)) {
+        texts.push(record.text);
+      }
+    }
+  }
 }
 
 /**
@@ -342,10 +412,40 @@ function parseToolUpdate(update: Record<string, unknown>): ToolPatch {
     if (typeof input.cwd === "string") patch.cwd = input.cwd;
   }
 
+  const diffs: ToolDiff[] = [];
+  const texts: string[] = [];
+  const images: ToolImage[] = [];
+
+  if (Array.isArray(update.content)) {
+    extractToolBlocks(update.content, texts, images, diffs);
+  }
+
   const output = asRecord(update.rawOutput);
   if (output) {
     patch.rawOutput = update.rawOutput;
     if (typeof output.exit_code === "number") patch.exitCode = output.exit_code;
+    const resultRecord = asRecord(output.result) ?? output;
+    if (Array.isArray(resultRecord.content)) {
+      extractToolBlocks(resultRecord.content, texts, images, diffs);
+    } else if (
+      typeof resultRecord.output === "string" &&
+      resultRecord.output.trim()
+    ) {
+      extractToolBlocks(
+        [{ type: "text", text: resultRecord.output }],
+        texts,
+        images,
+        diffs,
+      );
+    }
+    const errRecord = asRecord(output.error);
+    if (
+      typeof errRecord?.message === "string" &&
+      errRecord.message.trim() &&
+      !texts.includes(errRecord.message)
+    ) {
+      texts.push(errRecord.message);
+    }
   }
 
   if (Array.isArray(update.locations)) {
@@ -356,30 +456,9 @@ function parseToolUpdate(update: Record<string, unknown>): ToolPatch {
     if (paths.length > 0) patch.paths = paths;
   }
 
-  if (Array.isArray(update.content)) {
-    const diffs: ToolDiff[] = [];
-    const texts: string[] = [];
-    for (const block of update.content) {
-      const record = asRecord(block);
-      if (!record) continue;
-      if (record.type === "diff" && typeof record.path === "string") {
-        diffs.push({
-          path: record.path,
-          oldText:
-            typeof record.oldText === "string" ? record.oldText : undefined,
-          newText: typeof record.newText === "string" ? record.newText : "",
-        });
-      }
-      if (record.type === "content") {
-        const inner = asRecord(record.content);
-        if (inner?.type === "text" && typeof inner.text === "string") {
-          texts.push(inner.text);
-        }
-      }
-    }
-    if (diffs.length > 0) patch.diffs = diffs;
-    if (texts.length > 0) patch.outputDelta = texts.join("\n");
-  }
+  if (diffs.length > 0) patch.diffs = diffs;
+  if (images.length > 0) patch.images = images;
+  if (texts.length > 0) patch.outputDelta = texts.join("\n");
 
   // codex-acp streams terminal output through `_meta`, not `content`.
   const meta = asRecord(update._meta);
@@ -431,6 +510,7 @@ function upsertTool(
         exitCode: patch.exitCode ?? null,
         paths: patch.paths,
         diffs: patch.diffs,
+        images: patch.images,
         rawInput: patch.rawInput,
         rawOutput: patch.rawOutput,
         startedAt: now,
@@ -444,6 +524,23 @@ function upsertTool(
   if (current.kind !== "tool") return entries;
   const status = patch.status ?? current.status;
   const finished = status === "completed" || status === "failed";
+  let mergedImages = current.images;
+  if (patch.images?.length) {
+    const existing = current.images ?? [];
+    const combined = [...existing];
+    for (const img of patch.images) {
+      if (!combined.some((item) => item.dataUrl === img.dataUrl)) {
+        combined.push(img);
+      }
+    }
+    mergedImages = combined;
+  }
+  const nextOutput = patch.outputDelta
+    ? (current.output ?? "").includes(patch.outputDelta)
+      ? current.output
+      : capOutput((current.output ?? "") + patch.outputDelta)
+    : current.output;
+
   const next: ChatEntry = {
     ...current,
     title: patch.title?.trim() || current.title,
@@ -451,12 +548,11 @@ function upsertTool(
     kindLabel: patch.kind ?? current.kindLabel,
     command: patch.command ?? current.command,
     cwd: patch.cwd ?? current.cwd,
-    output: patch.outputDelta
-      ? capOutput((current.output ?? "") + patch.outputDelta)
-      : current.output,
+    output: nextOutput,
     exitCode: patch.exitCode ?? current.exitCode,
     paths: patch.paths ?? current.paths,
     diffs: patch.diffs ?? current.diffs,
+    images: mergedImages,
     rawInput: patch.rawInput ?? current.rawInput,
     rawOutput: patch.rawOutput ?? current.rawOutput,
     endedAt: finished ? (current.endedAt ?? now) : current.endedAt,

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { ChatEntry } from "#/stores/chat-store";
 import { cn } from "#/utils/utils";
+import { ImageLightbox } from "./image-lightbox";
 
 type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
 
@@ -141,6 +142,25 @@ export function ToolCallRow({ entry }: { entry: ToolEntry }) {
         </pre>
       ) : null}
 
+      {entry.images?.length ? (
+        <div
+          className="mx-2.5 mb-2 flex flex-wrap gap-2"
+          data-testid="tool-call-images"
+        >
+          {entry.images.map((image, idx) => (
+            <ImageLightbox
+              key={`${entry.id}-img-${idx}`}
+              src={image.dataUrl}
+              alt={`${label} (${idx + 1})`}
+              width={480}
+              height={320}
+              buttonClassName="rounded-lg border border-neutral-800 bg-neutral-950/60"
+              imageClassName="max-h-64 w-auto object-contain"
+            />
+          ))}
+        </div>
+      ) : null}
+
       {open ? (
         <div
           data-testid="tool-call-detail"
@@ -159,6 +179,12 @@ export function ToolCallRow({ entry }: { entry: ToolEntry }) {
                   {shortPath(entry.cwd)}
                 </p>
               ) : null}
+            </div>
+          ) : entry.rawInput ? (
+            <div className="border-b border-neutral-800/60 px-2 py-1.5">
+              <pre className="max-h-32 overflow-auto font-mono text-[10px] leading-4 whitespace-pre-wrap text-neutral-500">
+                {JSON.stringify(entry.rawInput, null, 2)}
+              </pre>
             </div>
           ) : null}
 

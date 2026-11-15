@@ -92,7 +92,7 @@ export async function executeAgentStep(
   try {
     const cuaMcp =
       node.computer_use !== "none"
-        ? await resolveCuaMcpServer().catch(() => null)
+        ? await resolveCuaMcpServer(process.cwd()).catch(() => null)
         : null;
     client = await AcpClient.start({
       provider,
