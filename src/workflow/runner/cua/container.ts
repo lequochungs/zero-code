@@ -36,7 +36,7 @@ export const CUA_SOCKET = "/run/user/1000/zero-code-cua.sock";
 export const CUA_EXECUTABLE = "/usr/local/libexec/zero-code/cua-driver";
 export const INTERNAL_VIEWER_PORT = 6901;
 export const HOST_VIEWER_PORT = Number.parseInt(
-  process.env.ZC_CUA_VIEWER_PORT ?? "6080",
+  process.env.ZC_CUA_VIEWER_PORT ?? "6081",
   10,
 );
 
@@ -205,6 +205,16 @@ async function detectRuntimes(): Promise<{
 }
 
 function buildViewerUrl(password: string | null, port: number | null): string {
+  const customBase = process.env.ZC_CUA_VIEWER_BASE_URL?.trim();
+  if (customBase) {
+    const params = new URLSearchParams({
+      autoconnect: "true",
+      resize: "scale",
+      path: process.env.ZC_CUA_VIEWER_WS_PATH?.trim() || "cua-vnc/websockify",
+    });
+    if (password) params.set("password", password);
+    return `${customBase}#${params.toString()}`;
+  }
   if (!port) return "";
   const base = `http://127.0.0.1:${port}/vnc.html`;
   if (!password) return `${base}#autoconnect=true&resize=scale`;

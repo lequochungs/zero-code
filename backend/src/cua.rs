@@ -56,7 +56,7 @@ pub fn host_viewer_port() -> u16 {
     env::var("ZC_CUA_VIEWER_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(6080)
+        .unwrap_or(6081)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -254,6 +254,23 @@ async fn detect_runtimes() -> (Option<String>, Vec<String>, bool) {
 }
 
 fn build_viewer_url(password: Option<&str>, port: Option<u16>) -> String {
+    if let Ok(custom_base) = env::var("ZC_CUA_VIEWER_BASE_URL") {
+        let trimmed = custom_base.trim();
+        if !trimmed.is_empty() {
+            let ws_path = env::var("ZC_CUA_VIEWER_WS_PATH")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "cua-vnc/websockify".to_string());
+            let ws_encoded = urlencoding::encode(ws_path.trim());
+            return match password {
+                Some(pw) if !pw.is_empty() => format!(
+                    "{trimmed}#autoconnect=true&resize=scale&path={ws_encoded}&password={}",
+                    urlencoding::encode(pw)
+                ),
+                _ => format!("{trimmed}#autoconnect=true&resize=scale&path={ws_encoded}"),
+            };
+        }
+    }
     let Some(p) = port else {
         return String::new();
     };
