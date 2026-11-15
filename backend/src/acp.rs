@@ -1077,6 +1077,24 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 continue;
                             }
                         }
+                        // Any other agent-initiated request must get a reply, or the
+                        // adapter blocks forever waiting on it.
+                        if let (Some(id), Some(method)) =
+                            (val.get("id"), val.get("method").and_then(|m| m.as_str()))
+                        {
+                            if method != "session/request_permission" {
+                                let reply = serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": -32601,
+                                        "message": format!("Method not supported by client: {method}"),
+                                    }
+                                });
+                                let _ = in_tx_perm.send(reply.to_string());
+                                continue;
+                            }
+                        }
                         if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
                             if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
                                 updates_clone.lock().unwrap().push(update.clone());
@@ -1091,6 +1109,17 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                     }
                     alive_clone.store(false, Ordering::SeqCst);
+                    // Fail in-flight RPCs so callers never hang on a dead adapter.
+                    for (_, waiter) in pending_clone.lock().unwrap().drain() {
+                        let _ = waiter.send(Err("ACP agent process exited".to_string()));
+                    }
+                    let out_msg = serde_json::json!({
+                        "type": "error",
+                        "message": "ACP agent process exited",
+                    })
+                    .to_string();
+                    let mut subs = subs_clone.lock().unwrap();
+                    subs.retain(|(_, s_tx)| s_tx.send(out_msg.clone()).is_ok());
                 });
 
                 let handle = LiveAcpHandle {
