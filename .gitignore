@@ -9,3 +9,4 @@ workflows.db*
 .zero-code/
 *.tgz
 .DS_Store
+backend/target/

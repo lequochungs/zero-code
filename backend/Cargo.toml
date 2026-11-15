@@ -1,0 +1,25 @@
+[package]
+name = "zero-code-backend"
+version = "0.1.0"
+edition = "2021"
+description = "Rust (Axum + Tokio + SQLite) backend for Zero Code workflow builder with TryCua integration"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+hmac = "0.12"
+sha2 = "0.10"
+scrypt = { version = "0.11", default-features = false, features = ["std"] }
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+urlencoding = "2.1"
+unicode-normalization = "0.1"

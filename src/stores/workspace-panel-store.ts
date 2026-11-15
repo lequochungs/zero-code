@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type WorkspacePanelTab = "files" | "changes" | "terminal";
+export type WorkspacePanelTab = "files" | "changes" | "terminal" | "screen";
 
 export interface WorkspacePanelRequest {
   workspaceId: string;

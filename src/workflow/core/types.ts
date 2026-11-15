@@ -49,6 +49,7 @@ export interface AgentNode extends BaseNode {
   type: "agent";
   provider?: "codex" | "agy" | "claude-code" | "gemini" | "opencode" | string;
   workspace?: "worktree" | "current" | string;
+  computer_use?: "none" | "container" | string;
   prompt: string;
   system_prompt?: string;
   tools?: string[];

@@ -533,6 +533,27 @@ export function WorkflowPropertiesPanel({
             </div>
 
             <div>
+              <span className="mb-1 block font-medium text-neutral-400">
+                Computer Use (TryCua)
+              </span>
+              <select
+                value={node.computer_use || "none"}
+                onChange={(e) =>
+                  updateField(
+                    "computer_use",
+                    e.target.value === "none" ? undefined : e.target.value,
+                  )
+                }
+                className="w-full rounded border border-neutral-700 bg-neutral-950 px-2.5 py-1.5 text-neutral-200"
+              >
+                <option value="none">None (Headless CLI only)</option>
+                <option value="container">
+                  Docker Container VM (trycua/xfce-cua)
+                </option>
+              </select>
+            </div>
+
+            <div>
               <div className="mb-1 flex items-center justify-between">
                 <span className="font-medium text-neutral-400">
                   Agent Prompt

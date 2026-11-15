@@ -449,6 +449,86 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
       },
     ],
   },
+
+  cua: {
+    id: "cua",
+    name: "TryCua Desktop VM",
+    description:
+      "Control the isolated Linux XFCE desktop container via TryCua (cua-driver)",
+    events: [],
+    actions: [
+      {
+        id: "desktop.screenshot",
+        name: "Capture Desktop Screenshot",
+        description:
+          "Capture the current XFCE desktop state and PNG frame from cua-driver",
+        params: [],
+      },
+      {
+        id: "desktop.click",
+        name: "Click Coordinates",
+        description: "Click the mouse at (x, y) on the virtual desktop",
+        params: [
+          {
+            name: "x",
+            label: "X Coordinate",
+            type: "number",
+            required: true,
+          },
+          {
+            name: "y",
+            label: "Y Coordinate",
+            type: "number",
+            required: true,
+          },
+          {
+            name: "button",
+            label: "Mouse Button",
+            type: "select",
+            default: "left",
+            options: [
+              { label: "Left", value: "left" },
+              { label: "Right", value: "right" },
+              { label: "Middle", value: "middle" },
+            ],
+          },
+        ],
+      },
+      {
+        id: "desktop.type_text",
+        name: "Type Text",
+        description: "Type text into the focused window on the virtual desktop",
+        params: [
+          {
+            name: "text",
+            label: "Text to Type",
+            type: "string",
+            required: true,
+          },
+        ],
+      },
+      {
+        id: "desktop.exec",
+        name: "Execute Command in Desktop VM",
+        description:
+          "Run a shell command inside /home/cua/workspace in the TryCua container",
+        params: [
+          {
+            name: "command",
+            label: "Shell Command",
+            type: "string",
+            required: true,
+          },
+          {
+            name: "timeout_seconds",
+            label: "Timeout (seconds)",
+            type: "number",
+            default: 60,
+          },
+        ],
+      },
+    ],
+  },
 };
 
 export function getConnector(

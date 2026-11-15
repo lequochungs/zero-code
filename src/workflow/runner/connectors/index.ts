@@ -4,6 +4,7 @@ import { shellExecAction } from "./shell.ts";
 import { githubConnector } from "./github.ts";
 import { linearConnector } from "./linear.ts";
 import { telegramConnector } from "./telegram.ts";
+import { cuaConnector } from "./cua.ts";
 
 const CONNECTORS: Record<string, ConnectorHandler> = {
   http: {
@@ -19,6 +20,7 @@ const CONNECTORS: Record<string, ConnectorHandler> = {
   github: githubConnector,
   linear: linearConnector,
   telegram: telegramConnector,
+  cua: cuaConnector,
 };
 
 export async function dispatchAction(

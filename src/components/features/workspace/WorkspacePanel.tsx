@@ -3,6 +3,7 @@ import {
   Copy,
   FileCode2,
   GitBranch,
+  Monitor,
   Plus,
   RefreshCw,
   Search,
@@ -28,6 +29,7 @@ import {
 } from "../files-tab/file-content-viewer";
 import { FileTreeView } from "../files-tab/file-tree-view";
 import { SegmentedToggle } from "../files-tab/segmented-toggle";
+import { CuaScreenPane } from "../cua/cua-screen-pane";
 
 const TerminalPane = React.lazy(() =>
   import("../terminal/terminal-pane").then((module) => ({
@@ -35,7 +37,7 @@ const TerminalPane = React.lazy(() =>
   })),
 );
 
-type WorkspaceTab = "files" | "changes" | "terminal";
+type WorkspaceTab = "files" | "changes" | "terminal" | "screen";
 
 /**
  * Where the Changes tab reads from: the agent's own edits for the newest
@@ -53,6 +55,7 @@ const TABS: { value: WorkspaceTab; label: string; icon: typeof FileCode2 }[] = [
   { value: "files", label: "Files", icon: FileCode2 },
   { value: "changes", label: "Changes", icon: GitBranch },
   { value: "terminal", label: "Terminal", icon: SquareTerminal },
+  { value: "screen", label: "Desktop", icon: Monitor },
 ];
 
 interface PanelState {
@@ -470,6 +473,13 @@ export function WorkspacePanel({
             />
           </React.Suspense>
         </div>
+      ) : null}
+
+      {activeCore === "screen" ? (
+        <CuaScreenPane
+          workspacePath={workspacePath}
+          className="min-h-0 flex-1"
+        />
       ) : null}
 
       {activeCore === "changes" ? (

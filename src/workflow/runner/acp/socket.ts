@@ -12,6 +12,7 @@ import { resolveAcpProvider } from "./providers.ts";
 import { listWorkspaceSessions } from "./sessions.ts";
 import type { WorkspaceLookup } from "../../core/workspace.ts";
 import { ManagedAgentSession, agentSessionManager } from "./session-manager.ts";
+import { resolveCuaMcpServer } from "../cua/container.ts";
 
 export const AGENT_SOCKET_PATH = "/ws/agent";
 
@@ -192,10 +193,12 @@ class AgentSocketSession {
     // Wire update events while start/load is running
     managedSession.subscribers.add(this.ws);
 
+    const cuaMcp = await resolveCuaMcpServer().catch(() => null);
     const client = await AcpClient.start({
       provider,
       cwd: workingDir,
       sessionId,
+      mcpServers: cuaMcp ? [cuaMcp] : [],
       onUpdate: (update) => managedSession.onUpdate(update),
       onPermission: (request) => managedSession.requestPermission(request),
       onStderr: (line) => managedSession.onStderr(line),

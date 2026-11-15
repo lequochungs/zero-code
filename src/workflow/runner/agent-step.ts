@@ -6,6 +6,7 @@ import type { AgentNode } from "../core/types.ts";
 import { AcpClient, type AcpPermissionOption } from "./acp/client.ts";
 import { resolveAcpProvider } from "./acp/providers.ts";
 import type { ActionContext } from "./connectors/types.ts";
+import { resolveCuaMcpServer } from "./cua/container.ts";
 
 export interface AgentStepResult {
   status: "done" | "failed";
@@ -89,10 +90,15 @@ export async function executeAgentStep(
   let client: AcpClient | null = null;
 
   try {
+    const cuaMcp =
+      node.computer_use !== "none"
+        ? await resolveCuaMcpServer().catch(() => null)
+        : null;
     client = await AcpClient.start({
       provider,
       cwd: process.cwd(),
       requestTimeoutMs: timeoutMs,
+      mcpServers: cuaMcp ? [cuaMcp] : [],
       onUpdate: (update: AgentSessionUpdate) => {
         if (
           update.sessionUpdate === "agent_message_chunk" &&

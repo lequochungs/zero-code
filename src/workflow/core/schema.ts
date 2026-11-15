@@ -54,6 +54,7 @@ export const AgentNodeSchema = BaseNodeSchema.extend({
   type: z.literal("agent"),
   provider: z.string().default("codex"),
   workspace: z.string().default("worktree"),
+  computer_use: z.enum(["none", "container"]).optional(),
   prompt: z.string().min(1, "Agent prompt is required"),
   system_prompt: z.string().optional(),
   tools: z.array(z.string()).optional(),

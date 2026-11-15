@@ -1,4 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { CuaLifecycleAction } from "../core/cua-protocol.ts";
+import {
+  captureCuaFrame,
+  execInCuaContainer,
+  getCuaContainerStatus,
+  runCuaContainerAction,
+} from "./cua/container.ts";
 import { WorkflowStore } from "./store.ts";
 import { WorkflowExecutor } from "./executor.ts";
 
@@ -22,6 +29,7 @@ export function createWorkflowHandler(options: WorkflowServerOptions) {
       !pathname.startsWith("/api/workflows") &&
       !pathname.startsWith("/api/runs") &&
       !pathname.startsWith("/api/gates") &&
+      !pathname.startsWith("/api/cua") &&
       !pathname.startsWith("/hooks/")
     ) {
       return false; // not handled by workflow engine
@@ -66,6 +74,53 @@ export function createWorkflowHandler(options: WorkflowServerOptions) {
     };
 
     try {
+      // --- TryCua Desktop VM (/api/cua/*) ---
+      if (pathname === "/api/cua/status" && method === "GET") {
+        const probe = url.searchParams.get("probe") !== "0";
+        const status = await getCuaContainerStatus({ probeDesktop: probe });
+        sendJson(200, { status });
+        return true;
+      }
+
+      if (pathname === "/api/cua/action" && method === "POST") {
+        const body = await readBody();
+        const action = String(body.action || "") as CuaLifecycleAction;
+        if (!["pull", "run", "start", "stop", "remove"].includes(action)) {
+          sendJson(400, {
+            error:
+              "Invalid action. Expected one of: pull, run, start, stop, remove",
+          });
+          return true;
+        }
+        const status = await runCuaContainerAction(action, {
+          workspaceDir:
+            typeof body.workspaceDir === "string"
+              ? body.workspaceDir
+              : undefined,
+        });
+        sendJson(200, { status });
+        return true;
+      }
+
+      if (pathname === "/api/cua/frame" && method === "GET") {
+        const frame = await captureCuaFrame();
+        sendJson(200, frame);
+        return true;
+      }
+
+      if (pathname === "/api/cua/exec" && method === "POST") {
+        const body = await readBody();
+        const command = String(body.command || "");
+        if (!command.trim()) {
+          sendJson(400, { error: "Field 'command' is required" });
+          return true;
+        }
+        const timeoutSeconds = Number(body.timeout_seconds ?? 60);
+        const result = await execInCuaContainer(command, timeoutSeconds);
+        sendJson(200, result);
+        return true;
+      }
+
       // --- Workflows ---
       if (pathname === "/api/workflows" && method === "GET") {
         sendJson(200, { workflows: store.listWorkflows() });

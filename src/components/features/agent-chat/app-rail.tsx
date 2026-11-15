@@ -1,6 +1,7 @@
 import { NavLink, useNavigate } from "react-router";
 import {
   LogOut,
+  Monitor,
   PanelLeftClose,
   PanelLeftOpen,
   SquareTerminal,
@@ -41,6 +42,12 @@ export function AppRail({ sidebarOpen, onToggleSidebar }: AppRailProps) {
     if (!activeWorkspaceId) return;
     navigate("/chat");
     openPanelTab(activeWorkspaceId, "terminal");
+  };
+
+  const openDesktop = () => {
+    if (!activeWorkspaceId) return;
+    navigate("/chat");
+    openPanelTab(activeWorkspaceId, "screen");
   };
 
   const signOut = () => {
@@ -117,6 +124,20 @@ export function AppRail({ sidebarOpen, onToggleSidebar }: AppRailProps) {
         >
           <SquareTerminal className="size-4" aria-hidden />
           <Tooltip label="Terminal" />
+        </button>
+        <button
+          type="button"
+          onClick={openDesktop}
+          disabled={!activeWorkspaceId}
+          aria-label="Desktop VM (TryCua)"
+          title="Desktop VM (TryCua)"
+          className={cn(
+            "group relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-lg text-neutral-500 hover:bg-neutral-900 hover:text-neutral-200",
+            !activeWorkspaceId && "cursor-not-allowed opacity-40",
+          )}
+        >
+          <Monitor className="size-4" aria-hidden />
+          <Tooltip label="Desktop VM (TryCua)" />
         </button>
       </div>
 

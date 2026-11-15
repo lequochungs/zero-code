@@ -8,6 +8,7 @@ import type {
   AgentPromptAttachment,
   AgentSessionUpdate,
 } from "../../core/agent-protocol.ts";
+import type { AcpMcpServerSpec } from "../../core/cua-protocol.ts";
 import { JsonRpcPeer } from "./jsonrpc.ts";
 import type { AcpProvider } from "./providers.ts";
 
@@ -217,6 +218,8 @@ export interface AcpClientOptions {
   cwd: string;
   /** Reopen this stored conversation instead of starting a new one. */
   sessionId?: string;
+  /** Optional MCP servers (e.g. TryCua Desktop VM) attached to this session. */
+  mcpServers?: AcpMcpServerSpec[];
   spawn?: AcpSpawner;
   requestTimeoutMs?: number;
   onUpdate?: (update: AgentSessionUpdate) => void;
@@ -321,6 +324,7 @@ export class AcpClient {
     const { child, peer } = await AcpClient.open(options);
 
     try {
+      const mcpServers = options.mcpServers ?? [];
       const session = (
         options.sessionId
           ? await peer.request(
@@ -328,13 +332,13 @@ export class AcpClient {
               {
                 sessionId: options.sessionId,
                 cwd: options.cwd,
-                mcpServers: [],
+                mcpServers,
               },
               0,
             )
           : await peer.request("session/new", {
               cwd: options.cwd,
-              mcpServers: [],
+              mcpServers,
             })
       ) as {
         sessionId?: string;

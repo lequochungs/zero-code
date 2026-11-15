@@ -3,6 +3,7 @@ import { useParams, Link } from "react-router";
 import {
   ArrowLeft,
   Bot,
+  Monitor,
   Save,
   Code,
   History,
@@ -20,7 +21,10 @@ import { WorkflowPropertiesPanel } from "../components/features/workflow/propert
 import { WorkflowTomlDrawer } from "../components/features/workflow/editor/WorkflowTomlDrawer";
 import { WorkflowHistoryDrawer } from "../components/features/workflow/editor/WorkflowHistoryDrawer";
 import { WorkflowDryRunModal } from "../components/features/workflow/editor/WorkflowDryRunModal";
-import { AgentConsoleDrawer } from "../components/features/workflow/agent/AgentConsoleDrawer";
+import {
+  AgentConsoleDrawer,
+  type AgentConsoleView,
+} from "../components/features/workflow/agent/AgentConsoleDrawer";
 
 /** Open the console on the provider the selected agent node is configured with. */
 function initialAgentProvider(node: WorkflowNode | null): AgentProviderId {
@@ -46,6 +50,7 @@ export default function WorkflowEditorPage() {
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [showDryRunModal, setShowDryRunModal] = useState(false);
   const [showAgentConsole, setShowAgentConsole] = useState(false);
+  const [consoleView, setConsoleView] = useState<AgentConsoleView>("console");
 
   // The canvas console runs the agent inside the active workspace.
   const activeWorkspaceId = useWorkspacesStore((state) => state.activeId);
@@ -227,11 +232,26 @@ export default function WorkflowEditorPage() {
 
           <button
             type="button"
-            onClick={() => setShowAgentConsole(true)}
+            onClick={() => {
+              setConsoleView("console");
+              setShowAgentConsole(true);
+            }}
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-emerald-300 hover:bg-neutral-700 sm:px-3"
           >
             <Bot className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Agent</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setConsoleView("screen");
+              setShowAgentConsole(true);
+            }}
+            className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-sky-300 hover:bg-neutral-700 sm:px-3"
+          >
+            <Monitor className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Desktop VM</span>
           </button>
 
           <button
@@ -315,6 +335,7 @@ export default function WorkflowEditorPage() {
           selectedNode?.type === "agent" ? selectedNode.prompt : ""
         }
         defaultProvider={initialAgentProvider(selectedNode)}
+        initialView={consoleView}
       />
     </div>
   );
