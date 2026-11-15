@@ -2,6 +2,9 @@
 # Pull main and restart the systemd unit that serves this checkout.
 set -euo pipefail
 
+# Ensure Cargo and Node are on PATH
+export PATH="$HOME/.cargo/bin:$PATH"
+
 # Default to the checkout this script lives in, so the repo carries no
 # machine-specific or per-user paths.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,11 +16,6 @@ git fetch --prune origin main
 git reset --hard origin/main
 npm ci --include=dev --no-audit --no-fund
 npm run build
-if command -v cargo >/dev/null 2>&1; then
-  cargo build --manifest-path backend/Cargo.toml --release
-elif [[ -x "$HOME/.cargo/bin/cargo" ]]; then
-  "$HOME/.cargo/bin/cargo" build --manifest-path backend/Cargo.toml --release
-fi
 
 restart_unit() {
   if sudo -n systemctl restart "$UNIT" 2>/dev/null; then
