@@ -263,18 +263,18 @@ export function SessionSettings({
         className="flex cursor-pointer items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700 hover:text-neutral-100 lg:max-w-[10rem] lg:px-2 xl:max-w-[17rem]"
       >
         <Cpu className="h-3.5 w-3.5 shrink-0 text-neutral-400" aria-hidden />
-        <span className="hidden min-w-0 truncate lg:inline">
+        <span className="min-w-0 max-w-28 truncate sm:max-w-40">
           {modelName || modeLabel || "Settings"}
         </span>
         {currentEffortName ? (
-          <span className="hidden shrink-0 text-[10px] text-neutral-500 xl:inline">
+          <span className="hidden shrink-0 text-[10px] text-neutral-500 sm:inline">
             · {currentEffortName}
           </span>
         ) : null}
         {modeLabel ? (
           <span
             className={cn(
-              "hidden shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[9px] font-medium tracking-wide uppercase xl:flex",
+              "hidden shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[9px] font-medium tracking-wide uppercase sm:flex",
               currentMode === "agent-full-access"
                 ? "bg-amber-500/15 text-amber-300"
                 : "bg-neutral-800 text-neutral-400",
@@ -297,7 +297,7 @@ export function SessionSettings({
         <div
           role="dialog"
           aria-label="Agent settings"
-          className="absolute top-full right-0 z-40 mt-2 w-80 max-w-[calc(100vw-1.5rem)] overflow-hidden rounded-xl border border-neutral-800 bg-neutral-950 shadow-2xl"
+          className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[calc(100vw-5rem)] overflow-hidden rounded-xl border border-neutral-800 bg-neutral-950 shadow-2xl"
         >
           {modeOption ? (
             <div className="border-b border-neutral-800/80 px-2.5 py-2">

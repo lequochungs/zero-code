@@ -275,64 +275,9 @@ export function AgentChatPanel({
           <h1 className="hidden truncate text-sm font-semibold text-neutral-100 lg:block">
             {workspace.name}
           </h1>
-          {workspace.branch ? (
-            <span className="hidden shrink-0 items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400 xl:flex">
-              <GitBranch className="h-3 w-3" aria-hidden />
-              {workspace.branch}
-            </span>
-          ) : null}
-          <StatusPill running={running} waiting={permissions.length} />
-          {session && !session.connected ? (
-            <button
-              type="button"
-              onClick={() => actions.reconnect(activeKey)}
-              title="The socket to the agent dropped. Click to attach again."
-              className="flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
-            >
-              <RefreshCw className="size-3" aria-hidden />
-              Reconnect
-            </button>
-          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          <SessionSettings
-            options={configOptions}
-            config={config}
-            models={session?.models ?? []}
-            loading={session?.configStatus === "loading"}
-            onChange={(configId, value) =>
-              actions.setConfig(activeKey, configId, value)
-            }
-            onClear={(configId) => actions.clearConfig(activeKey, configId)}
-          />
-
-          {started ? (
-            <span
-              title="Agent provider for this conversation"
-              className="hidden items-center rounded-md border border-neutral-800 bg-neutral-900/60 px-2 py-1 text-[11px] text-neutral-400 sm:flex"
-            >
-              {providerLabel(provider)}
-            </span>
-          ) : (
-            <select
-              value={provider}
-              onChange={(event) =>
-                actions.setProvider(
-                  activeKey,
-                  event.target.value as AgentProviderId,
-                )
-              }
-              aria-label="Agent provider"
-              title="Agent provider"
-              className="cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
-            >
-              <option value="codex">Codex</option>
-              <option value="agy">AGY</option>
-              <option value="simulate">Simulated</option>
-            </select>
-          )}
-
           <button
             type="button"
             onClick={startNewChat}
@@ -464,6 +409,67 @@ export function AgentChatPanel({
       </div>
 
       <ChatComposer
+        controls={
+          <>
+            <SessionSettings
+              options={configOptions}
+              config={config}
+              models={session?.models ?? []}
+              loading={session?.configStatus === "loading"}
+              onChange={(configId, value) =>
+                actions.setConfig(activeKey, configId, value)
+              }
+              onClear={(configId) => actions.clearConfig(activeKey, configId)}
+            />
+
+            {started ? (
+              <span
+                title="Agent provider for this conversation"
+                className="flex items-center rounded-md border border-neutral-800 bg-neutral-900/60 px-2 py-1 text-[11px] text-neutral-400"
+              >
+                {providerLabel(provider)}
+              </span>
+            ) : (
+              <select
+                value={provider}
+                onChange={(event) =>
+                  actions.setProvider(
+                    activeKey,
+                    event.target.value as AgentProviderId,
+                  )
+                }
+                aria-label="Agent provider"
+                title="Agent provider"
+                className="cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
+              >
+                <option value="codex">Codex</option>
+                <option value="agy">AGY</option>
+                <option value="simulate">Simulated</option>
+              </select>
+            )}
+            {workspace.branch ? (
+              <span
+                title={workspace.branch}
+                className="flex max-w-28 min-w-0 items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400"
+              >
+                <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
+                <span className="truncate">{workspace.branch}</span>
+              </span>
+            ) : null}
+            <StatusPill running={running} waiting={permissions.length} />
+            {session && !session.connected ? (
+              <button
+                type="button"
+                onClick={() => actions.reconnect(activeKey)}
+                title="The socket to the agent dropped. Click to attach again."
+                className="flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+              >
+                <RefreshCw className="size-3" aria-hidden />
+                Reconnect
+              </button>
+            ) : null}
+          </>
+        }
         value={draft}
         onChange={(value) => actions.setDraft(activeKey, value)}
         onSubmit={submit}

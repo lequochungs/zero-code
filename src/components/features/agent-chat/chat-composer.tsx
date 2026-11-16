@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { ArrowUp, FileText, Loader2, Paperclip, Square, X } from "lucide-react";
 import type { AgentPromptAttachment } from "#/workflow/core/agent-protocol";
 import { prepareAttachments } from "#/utils/chat-attachments";
@@ -6,6 +6,7 @@ import { cn } from "#/utils/utils";
 import { ImageLightbox } from "./image-lightbox";
 
 export interface ChatComposerProps {
+  controls?: ReactNode;
   value: string;
   onChange: (value: string) => void;
   onSubmit: () => void;
@@ -37,6 +38,7 @@ function imagePreview(attachment: AgentPromptAttachment): string | undefined {
  * content, then it turns into Send (the message becomes a steer).
  */
 export function ChatComposer({
+  controls,
   value,
   onChange,
   onSubmit,
@@ -171,20 +173,48 @@ export function ChatComposer({
             </ul>
           ) : null}
 
-          <div className="flex items-end gap-1.5 px-2 py-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              tabIndex={-1}
-              aria-label="Choose files to attach"
-              className="sr-only"
-              onChange={(event) => {
-                const files = Array.from(event.target.files ?? []);
-                event.target.value = "";
-                void addFiles(files);
-              }}
-            />
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            tabIndex={-1}
+            aria-label="Choose files to attach"
+            className="sr-only"
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = "";
+              void addFiles(files);
+            }}
+          />
+          <textarea
+            ref={textareaRef}
+            value={value}
+            onChange={(event) => onChange(event.target.value)}
+            onPaste={(event) => {
+              const files = Array.from(event.clipboardData.files);
+              if (files.length === 0) return;
+              event.preventDefault();
+              void addFiles(files);
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey) return;
+              event.preventDefault();
+              // IME conversion uses Enter to confirm a candidate; Safari can
+              // clear isComposing before this handler sees that keystroke.
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return;
+              }
+              if (canSend) formRef.current?.requestSubmit();
+            }}
+            rows={1}
+            disabled={disabled}
+            placeholder={placeholder}
+            aria-label="Message the agent"
+            aria-describedby={attachmentError ? helpId : undefined}
+            className="block max-h-[200px] min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base leading-6 text-neutral-100 placeholder:text-neutral-600 focus:outline-none sm:text-sm"
+          />
+
+          <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -201,34 +231,8 @@ export function ChatComposer({
               )}
             </button>
 
-            <textarea
-              ref={textareaRef}
-              value={value}
-              onChange={(event) => onChange(event.target.value)}
-              onPaste={(event) => {
-                const files = Array.from(event.clipboardData.files);
-                if (files.length === 0) return;
-                event.preventDefault();
-                void addFiles(files);
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "Enter" || event.shiftKey) return;
-                event.preventDefault();
-                // IME conversion uses Enter to confirm a candidate; Safari can
-                // clear isComposing before this handler sees that keystroke.
-                if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                  return;
-                }
-                if (canSend) formRef.current?.requestSubmit();
-              }}
-              rows={1}
-              disabled={disabled}
-              placeholder={placeholder}
-              aria-label="Message the agent"
-              aria-describedby={attachmentError ? helpId : undefined}
-              className="max-h-[200px] min-h-[32px] flex-1 resize-none bg-transparent py-1.5 text-base leading-6 text-neutral-100 placeholder:text-neutral-600 focus:outline-none sm:text-sm"
-            />
-
+            {controls}
+            <span className="flex-1" />
             {showStop ? (
               <button
                 type="button"
