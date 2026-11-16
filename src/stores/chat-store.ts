@@ -285,6 +285,15 @@ function valuesOf(options: AgentConfigOption[]): Record<string, string> {
   return values;
 }
 
+function isIgnoredModelWarning(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return (
+    text.startsWith("Warning: This session was recorded with model ") ||
+    (text.includes("This session was recorded with model ") &&
+      text.includes("Consider switching back to"))
+  );
+}
+
 /**
  * Rebuild a transcript from rows stored in SQLite, using the same reducers as
  * the live socket (`appendChunk` for text, `upsertTool` for tool calls), so a
@@ -307,7 +316,7 @@ function entriesFromStore(messages: ChatMessageDetail[]): ChatEntry[] {
       continue;
     }
     if (message.kind === "agent" || message.kind === "thought") {
-      if (!message.text) continue;
+      if (!message.text || isIgnoredModelWarning(message.text)) continue;
       entries = appendChunk(entries, message.kind, message.text);
       continue;
     }
@@ -664,7 +673,7 @@ function applyMessage(
       switch (update.sessionUpdate) {
         case "agent_message_chunk": {
           const text = update.content?.text;
-          if (!text) return session;
+          if (!text || isIgnoredModelWarning(text)) return session;
           return {
             ...session,
             entries: appendChunk(session.entries, "agent", text),

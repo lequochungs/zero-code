@@ -94,6 +94,13 @@ export function ChatMessage({
   }
 
   if (entry.kind === "agent") {
+    if (
+      entry.text.startsWith("Warning: This session was recorded with model ") ||
+      (entry.text.includes("This session was recorded with model ") &&
+        entry.text.includes("Consider switching back to"))
+    ) {
+      return null;
+    }
     return (
       <div
         className="min-w-0 text-sm leading-6 text-neutral-100"

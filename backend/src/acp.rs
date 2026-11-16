@@ -502,7 +502,7 @@ pub async fn run_acp_agent_step(
     let (cmd_name, args, extra_env) = resolve_provider_command(provider);
     let cwd = env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
     let cwd_str = cwd.to_string_lossy().to_string();
-    let cua_mcp = if enable_cua {
+    let cua_mcp = if enable_cua && provider != "agy" {
         resolve_cua_mcp_server(data_dir, Some(&cwd_str)).await
     } else {
         None
@@ -772,6 +772,27 @@ fn merge_tool_update(target: &mut serde_json::Value, update: &serde_json::Value)
     }
 }
 
+/// Checks if an update chunk is an adapter advisory warning (e.g. model mismatch
+/// notice from Codex on resume) that should not be displayed or persisted.
+fn is_ignored_warning_chunk(update: &serde_json::Value) -> bool {
+    let kind = update.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "agent_message_chunk" {
+        if let Some(text) = update
+            .get("content")
+            .and_then(|c| c.get("text"))
+            .and_then(|t| t.as_str())
+        {
+            if text.starts_with("Warning: This session was recorded with model ")
+                || (text.contains("This session was recorded with model ")
+                    && text.contains("Consider switching back to"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Collapse one turn of ACP updates into the rows worth persisting.
 ///
 /// Streamed chunks become at most one message per contiguous kind, tool calls
@@ -792,6 +813,9 @@ fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<Strin
         let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
+                if is_ignored_warning_chunk(u) {
+                    continue;
+                }
                 let role = if kind == "agent_thought_chunk" { "thought" } else { "agent" };
                 let text = u
                     .get("content")
@@ -1216,6 +1240,9 @@ fn spawn_legacy_agent(
             }
             if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
                 if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+                    if is_ignored_warning_chunk(update) {
+                        continue;
+                    }
                     if events.replaying.load(Ordering::SeqCst) {
                         // Replay of a loaded thread: keep it as a fallback only,
                         // never stream it live.
@@ -1279,6 +1306,9 @@ async fn spawn_sdk_agent(
                 let Some(update) = params.get("update") else {
                     return;
                 };
+                if is_ignored_warning_chunk(update) {
+                    return;
+                }
                 if updates.replaying.load(Ordering::SeqCst) {
                     // Replay of a loaded thread: keep it as a fallback only,
                     // never stream it live.
@@ -1889,7 +1919,11 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     .to_string(),
                 );
 
-                let cua_mcp = resolve_cua_mcp_server(&state.data_dir, Some(&ws.path)).await;
+                let cua_mcp = if provider != "agy" {
+                    resolve_cua_mcp_server(&state.data_dir, Some(&ws.path)).await
+                } else {
+                    None
+                };
                 let mcp_servers = match cua_mcp {
                     Some(spec) => vec![serde_json::to_value(spec).unwrap_or_default()],
                     None => Vec::new(),
@@ -2092,7 +2126,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if msg_type == "start" {
                             let text = msg.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                             if !text.is_empty() {
-                                if state.store.conversation_is_unnamed(&managed.session_id) {
+                                if managed.provider == "codex"
+                                    && state.store.conversation_is_unnamed(&managed.session_id)
+                                {
                                     name_conversation(&managed.handle, &managed.session_id, text)
                                         .await;
                                 }
@@ -2143,7 +2179,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 if let Some(ref sess) = current_session {
                     let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     if !text.is_empty() {
-                        if state.store.conversation_is_unnamed(&sess.session_id) {
+                        if sess.provider == "codex"
+                            && state.store.conversation_is_unnamed(&sess.session_id)
+                        {
                             name_conversation(&sess.handle, &sess.session_id, text).await;
                         }
                         let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
@@ -2411,5 +2449,20 @@ mod tests {
     fn ignores_other_update_kinds() {
         let updates = vec![serde_json::json!({ "sessionUpdate": "available_commands_update" })];
         assert!(turn_rows(&updates).is_empty());
+    }
+
+    #[test]
+    fn ignores_model_warning_chunks() {
+        let updates = vec![
+            chunk(
+                "agent_message_chunk",
+                "Warning: This session was recorded with model deepseek-v4.1-flash but is resuming with gpt-6.1-terra. Consider switching back to deepseek-v4.1-flash as it may affect Codex performance.",
+            ),
+            chunk("agent_message_chunk", "Hello world"),
+        ];
+        let rows = turn_rows(&updates);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "agent");
+        assert_eq!(rows[0].1, "Hello world");
     }
 }
