@@ -81,6 +81,9 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
                 "INITIAL_AGENT_MODE".to_string(),
                 env::var("INITIAL_AGENT_MODE").unwrap_or_else(|_| "agent-full-access".to_string()),
             );
+            if let Some((command, args)) = local_codex_acp() {
+                return (command, args, env_map);
+            }
             (
                 "npx".to_string(),
                 vec!["-y".to_string(), CODEX_ACP_PACKAGE.to_string()],
@@ -88,6 +91,33 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
             )
         }
     }
+}
+
+/// `npx -y pkg@version` still asks the registry before running, which costs
+/// seconds on every session. Prefer an explicit command, then the copy npx
+/// already unpacked, and only fall back to npm when neither exists.
+fn local_codex_acp() -> Option<(String, Vec<String>)> {
+    if let Ok(raw) = env::var("WORKFLOW_ACP_CODEX_CMD") {
+        let mut parts = raw.split_whitespace().map(str::to_string);
+        if let Some(command) = parts.next() {
+            if !command.is_empty() {
+                return Some((command, parts.collect()));
+            }
+        }
+    }
+
+    let root = Path::new(&env::var("HOME").ok()?).join(".npm/_npx");
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let candidate = entry.path().join("node_modules/.bin/codex-acp");
+        let Ok(modified) = std::fs::metadata(&candidate).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
+            newest = Some((modified, candidate.to_string_lossy().to_string()));
+        }
+    }
+    newest.map(|(_, path)| (path, Vec::new()))
 }
 
 fn flatten_choices(raw: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -553,6 +583,22 @@ impl LiveAcpHandle {
         rx.await.map_err(|_| "ACP process closed".to_string())?
     }
 
+    /// Same as `call`, but gives up instead of leaving the UI on "Starting…".
+    async fn call_within(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
+        match tokio::time::timeout(limit, self.call(method, params)).await {
+            Ok(result) => result,
+            Err(_) => Err(format!(
+                "{method} did not answer within {}s",
+                limit.as_secs()
+            )),
+        }
+    }
+
     fn notify(&self, method: &str, params: serde_json::Value) {
         let payload = serde_json::json!({
             "jsonrpc": "2.0",
@@ -724,6 +770,8 @@ struct ManagedAcpSession {
     config_map: Mutex<serde_json::Map<String, serde_json::Value>>,
     /// Index into `all_updates` where the current turn started.
     turn_start: Mutex<usize>,
+    /// When the last client detached; `None` while a client is attached.
+    idle_since: Mutex<Option<std::time::Instant>>,
 }
 
 impl ManagedAcpSession {
@@ -734,6 +782,7 @@ impl ManagedAcpSession {
     }
 
     fn attach(&self, conn_id: u64, tx: mpsc::UnboundedSender<String>) {
+        *self.idle_since.lock().unwrap() = None;
         {
             let mut subs = self.subscribers.lock().unwrap();
             subs.retain(|(id, _)| *id != conn_id);
@@ -749,7 +798,7 @@ impl ManagedAcpSession {
             })
             .to_string(),
         );
-        let cfg = self.config_options.lock().unwrap().clone();
+        let cfg = self.advertised_config();
         let mdls = self.models.lock().unwrap().clone();
         if !cfg.is_empty() || !mdls.is_empty() {
             let _ = tx.send(
@@ -795,6 +844,80 @@ impl ManagedAcpSession {
     fn detach(&self, conn_id: u64) {
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|(id, _)| *id != conn_id);
+        if subs.is_empty() {
+            *self.idle_since.lock().unwrap() = Some(std::time::Instant::now());
+        }
+    }
+
+    /// The options the adapter advertises, with the values this thread actually
+    /// chose applied on top. Adapters routinely report their own default here,
+    /// so merging is what keeps a reopened thread on the model it was running.
+    fn advertised_config(&self) -> Vec<serde_json::Value> {
+        let mut options = self.config_options.lock().unwrap().clone();
+        let requested = self.config_map.lock().unwrap().clone();
+        for option in options.iter_mut() {
+            let Some(id) = option.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(value) = requested.get(id) {
+                option["currentValue"] = value.clone();
+            }
+        }
+        options
+    }
+
+    /// Push a saved selection into the live process, so reattaching a thread
+    /// restores its model/thinking instead of inheriting whatever the process
+    /// happens to have.
+    async fn apply_config(&self, config: &serde_json::Map<String, serde_json::Value>) {
+        let advertised: Vec<String> = self
+            .config_options
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|option| option.get("id").and_then(|v| v.as_str()))
+            .map(str::to_string)
+            .collect();
+        for (config_id, value) in config {
+            let Some(value_str) = value.as_str() else {
+                continue;
+            };
+            // A stored value for an option this adapter no longer offers can
+            // never apply; asking anyway just earns an "Invalid params".
+            if !advertised.is_empty() && !advertised.iter().any(|id| id == config_id) {
+                continue;
+            }
+            // `config_map` only ever records a value after the adapter accepted
+            // it, so an unchanged value is already live in the process.
+            let applied = self.config_map.lock().unwrap().get(config_id) == Some(value);
+            if applied {
+                continue;
+            }
+            match self
+                .handle
+                .call_within(
+                    "session/set_config_option",
+                    serde_json::json!({
+                        "sessionId": self.session_id,
+                        "configId": config_id,
+                        "value": value_str,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                Ok(res) => {
+                    let next_options = normalize_config_options(res.get("configOptions"));
+                    if !next_options.is_empty() {
+                        *self.config_options.lock().unwrap() = next_options;
+                    }
+                    self.remember_config(config_id, value);
+                }
+                Err(err) => eprintln!(
+                    "[zero-code-rust] set_config_option {config_id}={value_str} failed: {err}"
+                ),
+            }
+        }
     }
 
     async fn run_prompt(self: &Arc<Self>, blocks: Vec<serde_json::Value>) {
@@ -814,12 +937,13 @@ impl ManagedAcpSession {
         self.broadcast(&serde_json::json!({ "type": "status", "status": "running" }));
         let res = self
             .handle
-            .call(
+            .call_within(
                 "session/prompt",
                 serde_json::json!({
                     "sessionId": self.session_id,
                     "prompt": blocks,
                 }),
+                Duration::from_secs(60 * 60),
             )
             .await;
         match res {
@@ -908,6 +1032,58 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 fn managed_sessions() -> &'static Mutex<HashMap<String, Arc<ManagedAcpSession>>> {
     MANAGED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// How long a thread may sit with nobody attached before its agent is killed.
+/// Every refresh used to leak a `codex-acp` process until the host ran out of
+/// memory (and swap), which then made new sessions crawl or hang.
+const IDLE_GRACE: Duration = Duration::from_secs(10 * 60);
+
+/// The grace period, overridable for tests and for hosts that want a tighter
+/// budget. A turn still in flight gets three times as long to finish.
+fn idle_grace() -> Duration {
+    std::env::var("ZC_IDLE_GRACE_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(IDLE_GRACE)
+}
+
+/// Kill agents nobody is attached to any more, plus sessions whose process
+/// already died. Called on a timer from `main`.
+pub fn reap_idle_sessions() {
+    let now = std::time::Instant::now();
+    let mut stale: Vec<(String, Arc<ManagedAcpSession>)> = Vec::new();
+    {
+        let sessions = managed_sessions().lock().unwrap();
+        for (sid, sess) in sessions.iter() {
+            if !sess.subscribers.lock().unwrap().is_empty() {
+                continue;
+            }
+            if !sess.alive.load(Ordering::SeqCst) {
+                stale.push((sid.clone(), sess.clone()));
+                continue;
+            }
+            let grace = idle_grace();
+            let limit = if *sess.status.lock().unwrap() == "running" {
+                grace.saturating_mul(3)
+            } else {
+                grace
+            };
+            let idle_for = sess
+                .idle_since
+                .lock()
+                .unwrap()
+                .map(|since| now.duration_since(since));
+            if idle_for.is_some_and(|idle| idle >= limit) {
+                stale.push((sid.clone(), sess.clone()));
+            }
+        }
+    }
+    for (sid, sess) in stale {
+        managed_sessions().lock().unwrap().remove(&sid);
+        tokio::spawn(async move { sess.kill_process().await });
+    }
 }
 
 async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -1059,6 +1235,11 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     let existing = managed_sessions().lock().unwrap().get(sid_to_load).cloned();
                     if let Some(sess) = existing {
                         if sess.alive.load(Ordering::SeqCst) {
+                            // A reattach must honour the selection the thread
+                            // was running, not the adapter's own default.
+                            if let Some(cfg) = msg.get("config").and_then(|v| v.as_object()) {
+                                sess.apply_config(cfg).await;
+                            }
                             sess.attach(conn_id, tx.clone());
                             current_session = Some(sess);
                             continue;
@@ -1130,6 +1311,14 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 let alive_flag = Arc::new(AtomicBool::new(true));
                 let alive_clone = alive_flag.clone();
                 let active_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume_sid.clone()));
+                // `session/load` replays the whole rollout as `session/update`
+                // notifications. That history already lives in SQLite, so
+                // forwarding it floods the socket and duplicates every message.
+                let replaying = Arc::new(AtomicBool::new(false));
+                let replaying_clone = replaying.clone();
+                let replayed: Arc<Mutex<Vec<serde_json::Value>>> =
+                    Arc::new(Mutex::new(Vec::new()));
+                let replayed_clone = replayed.clone();
 
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(c_stdout).lines();
@@ -1200,6 +1389,15 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                         if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
                             if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+                                if replaying_clone.load(Ordering::SeqCst) {
+                                    // Replay of a loaded thread: keep it as a
+                                    // fallback only, never stream it live.
+                                    let mut buf = replayed_clone.lock().unwrap();
+                                    if buf.len() < 8000 {
+                                        buf.push(update.clone());
+                                    }
+                                    continue;
+                                }
                                 updates_clone.lock().unwrap().push(update.clone());
                                 let out_msg = serde_json::json!({
                                     "type": "update",
@@ -1232,39 +1430,57 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     next_id: Arc::new(AtomicU64::new(1)),
                 };
 
-                let _ = handle
-                    .call(
+                if let Err(err) = handle
+                    .call_within(
                         "initialize",
                         serde_json::json!({
                             "protocolVersion": 1,
                             "clientCapabilities": {},
                             "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
                         }),
+                        Duration::from_secs(30),
                     )
-                    .await;
+                    .await
+                {
+                    kill_acp_child(&mut child).await;
+                    let _ = tx.send(
+                        serde_json::json!({
+                            "type": "error",
+                            "message": format!("The agent did not start: {err}"),
+                        })
+                        .to_string(),
+                    );
+                    continue;
+                }
 
+                // Drop the replayed history instead of streaming it; the same
+                // messages are already persisted.
+                replaying.store(resume_sid.is_some(), Ordering::SeqCst);
                 let session_res = if let Some(ref sid_to_load) = resume_sid {
                     handle
-                        .call(
+                        .call_within(
                             "session/load",
                             serde_json::json!({
                                 "sessionId": sid_to_load,
                                 "cwd": ws.path,
                                 "mcpServers": mcp_servers,
                             }),
+                            Duration::from_secs(60),
                         )
                         .await
                 } else {
                     handle
-                        .call(
+                        .call_within(
                             "session/new",
                             serde_json::json!({
                                 "cwd": ws.path,
                                 "mcpServers": mcp_servers,
                             }),
+                            Duration::from_secs(60),
                         )
                         .await
                 };
+                replaying.store(false, Ordering::SeqCst);
 
                 match session_res {
                     Ok(res) => {
@@ -1277,6 +1493,17 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         *active_sid.lock().unwrap() = Some(sid.clone());
                         let mut handle_with_sid = handle;
                         handle_with_sid.session_id = sid.clone();
+
+                        // A thread whose first turn never finished has no rows
+                        // in SQLite, so its replayed updates are all we have.
+                        if resume_sid.is_some()
+                            && state.store.get_chat_messages(&sid).is_empty()
+                        {
+                            let buffered = replayed.lock().unwrap().clone();
+                            if !buffered.is_empty() {
+                                *all_updates.lock().unwrap() = buffered;
+                            }
+                        }
 
                         let config_options = normalize_config_options(res.get("configOptions"));
                         let models = normalize_models(res.get("models"));
@@ -1331,6 +1558,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             store: state.store.clone(),
                             config_map: Mutex::new(initial_cfg.clone().unwrap_or_default()),
                             turn_start: Mutex::new(0),
+                            idle_since: Mutex::new(None),
                         });
 
                         managed_sessions()
@@ -1350,44 +1578,11 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         // anything: a reopened thread must keep the model and
                         // thinking level it was running, not the adapter default.
                         if let Some(cfg_obj) = msg.get("config").and_then(|v| v.as_object()) {
-                            for (cfg_id, cfg_val) in cfg_obj {
-                                if let Some(val_str) = cfg_val.as_str() {
-                                    if let Ok(c_res) = managed
-                                        .handle
-                                        .call(
-                                            "session/set_config_option",
-                                            serde_json::json!({
-                                                "sessionId": managed.session_id,
-                                                "configId": cfg_id,
-                                                "value": val_str,
-                                            }),
-                                        )
-                                        .await
-                                    {
-                                        let next_opts =
-                                            normalize_config_options(c_res.get("configOptions"));
-                                        if !next_opts.is_empty() {
-                                            *managed.config_options.lock().unwrap() = next_opts;
-                                        }
-                                        managed.remember_config(cfg_id, cfg_val);
-                                    }
-                                }
-                            }
+                            managed.apply_config(cfg_obj).await;
                         }
 
-                        if !config_options.is_empty() || !models.is_empty() {
-                            // Adapters do not always echo the applied value back,
-                            // so make the advertised state match what we asked for.
-                            let mut advertised = managed.config_options.lock().unwrap().clone();
-                            let requested = managed.config_map.lock().unwrap().clone();
-                            for option in advertised.iter_mut() {
-                                let Some(id) = option.get("id").and_then(|v| v.as_str()) else {
-                                    continue;
-                                };
-                                if let Some(value) = requested.get(id) {
-                                    option["currentValue"] = value.clone();
-                                }
-                            }
+                        let advertised = managed.advertised_config();
+                        if !advertised.is_empty() || !models.is_empty() {
                             managed.broadcast(&serde_json::json!({
                                 "type": "config",
                                 "configOptions": advertised,
@@ -1527,7 +1722,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 sess_cfg.remember_config(&config_id, &value);
                                 sess_cfg.broadcast(&serde_json::json!({
                                     "type": "config",
-                                    "configOptions": config_options,
+                                    "configOptions": sess_cfg.advertised_config(),
                                 }));
                             }
                         });

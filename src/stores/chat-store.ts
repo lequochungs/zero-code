@@ -616,9 +616,14 @@ function applyMessage(
       };
       // Options can disappear (a model with a fixed reasoning level drops
       // `reasoning_effort`), so drop values the agent no longer offers.
-      const offered = new Set(message.configOptions.map((option) => option.id));
-      for (const id of Object.keys(nextConfig)) {
-        if (!offered.has(id)) delete nextConfig[id];
+      // An adapter that advertises nothing must not wipe the stored choice.
+      if (message.configOptions.length > 0) {
+        const offered = new Set(
+          message.configOptions.map((option) => option.id),
+        );
+        for (const id of Object.keys(nextConfig)) {
+          if (!offered.has(id)) delete nextConfig[id];
+        }
       }
       return {
         ...session,
@@ -812,6 +817,12 @@ interface ChatStore {
 export const useChatStore = create<ChatStore>((set, get) => {
   const sockets = new Map<string, WebSocket>();
   const pending = new Map<string, AgentClientMessage[]>();
+  /** Backoff state for a socket that dropped without us closing it. */
+  const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const reconnectAttempts = new Map<string, number>();
+  const openedOnce = new Set<string>();
+  /** Sockets we closed ourselves must not trigger the reconnect loop. */
+  const intentionalCloses = new WeakSet<WebSocket>();
 
   const update = (
     key: string,
@@ -908,6 +919,20 @@ export const useChatStore = create<ChatStore>((set, get) => {
     for (const message of queue) send(key, message);
   };
 
+  /** Reconnect a socket that dropped, so a lost connection is not a dead UI. */
+  const scheduleReconnect = (key: string) => {
+    if (reconnectTimers.has(key)) return;
+    const attempt = (reconnectAttempts.get(key) ?? 0) + 1;
+    reconnectAttempts.set(key, attempt);
+    const delay = Math.min(1_000 * 2 ** (attempt - 1), 10_000);
+    const timer = setTimeout(() => {
+      reconnectTimers.delete(key);
+      if (!get().sessions[key]) return;
+      connect(key);
+    }, delay);
+    reconnectTimers.set(key, timer);
+  };
+
   const connect = (key: string) => {
     if (sockets.has(key)) return;
     const socket = new WebSocket(socketUrl());
@@ -916,21 +941,46 @@ export const useChatStore = create<ChatStore>((set, get) => {
     socket.addEventListener("open", () => {
       // A reset() may have replaced this socket while it was connecting.
       if (sockets.get(key) !== socket) return;
+      const first = !openedOnce.has(key);
+      openedOnce.add(key);
+      reconnectAttempts.delete(key);
       update(key, (session) => ({ ...session, connected: true }));
+      // A reconnect must re-attach to the thread, otherwise the server has no
+      // session for the prompt we are about to send and the UI waits forever.
+      // It has to go out before the queue, or a prompt typed while offline
+      // reaches a connection with no session and is dropped.
+      if (!first) {
+        const session = get().sessions[key];
+        if (session?.sessionId) {
+          send(key, {
+            type: "resume",
+            workspaceId: session.workspaceId,
+            sessionId: session.sessionId,
+            provider: session.provider,
+            ...(Object.keys(session.config).length > 0
+              ? { config: session.config }
+              : {}),
+          });
+        }
+      }
       flush(key);
     });
     socket.addEventListener("close", () => {
       // Ignore the close of a socket that reset() already replaced.
       if (sockets.get(key) !== socket) return;
       sockets.delete(key);
-      pending.delete(key);
+      const onPurpose = intentionalCloses.has(socket);
       update(key, (session) => ({
         ...session,
         connected: false,
         // A dropped socket must not leave the history spinner stuck.
         historyStatus:
           session.historyStatus === "loading" ? "idle" : session.historyStatus,
+        // Nor should it look like the agent is still thinking.
+        activity:
+          session.running && !onPurpose ? "Reconnecting…" : session.activity,
       }));
+      if (!onPurpose) scheduleReconnect(key);
     });
     socket.addEventListener("message", (event) => {
       let message: AgentServerMessage;
@@ -1144,9 +1194,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
         ) {
           rememberSession(session.workspaceId, null);
         }
-        sockets.get(k)?.close();
+        const socket = sockets.get(k);
+        if (socket) intentionalCloses.add(socket);
+        socket?.close();
         sockets.delete(k);
         pending.delete(k);
+        openedOnce.delete(k);
+        const timer = reconnectTimers.get(k);
+        if (timer) clearTimeout(timer);
+        reconnectTimers.delete(k);
+        reconnectAttempts.delete(k);
         delete nextSessions[k];
         delete nextActive[k];
       }
@@ -1436,9 +1493,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
         forgetActivity(key);
       }
       send(key, { type: "close" });
-      sockets.get(key)?.close();
+      const socket = sockets.get(key);
+      if (socket) intentionalCloses.add(socket);
+      socket?.close();
       sockets.delete(key);
       pending.delete(key);
+      openedOnce.delete(key);
+      reconnectAttempts.delete(key);
+      const reconnectTimer = reconnectTimers.get(key);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimers.delete(key);
       const provider = session.provider;
       set({
         sessions: {

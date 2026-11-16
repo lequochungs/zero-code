@@ -280,6 +280,17 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .expect("failed to bind address");
+    // Sweep detached agent sessions; a refresh must not leak a codex process.
+    let sweep = std::env::var("ZC_IDLE_SWEEP_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(60);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(sweep)).await;
+            acp::reap_idle_sessions();
+        }
+    });
     println!("[zero-code-rust] listening on http://{addr}");
     axum::serve(listener, app).await.expect("server error");
 }
