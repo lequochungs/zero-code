@@ -57,6 +57,15 @@ before committing.
   the workspace and MCP tool calls) failed without ever reaching the UI. The
   permissions pill in the chat settings switches a session to read-only,
   workspace-write, auto review, or full access.
+- `initialize` declares `_meta.jetbrains.air` with `sessionIndex`
+  (`client_capabilities`). `codex-acp` gates every `_session/*` method on that
+  capability, and `_session/rename` is how the backend tells the adapter the
+  thread's title before the first turn ends; without it the adapter answers
+  "method not found" and then asks a model it pins (`gpt-5.6-luna`) to name the
+  thread itself. For the same reason the adapter runs with
+  `CODEX_ACP_PROMPT_SUGGESTIONS=false`: the follow-up suggestions it would
+  generate after every turn are not rendered anywhere and also use that pinned
+  model.
 - `WORKFLOW_AGENT_SIMULATE=1` (or `provider = "simulate"` on an agent node)
   keeps a workflow run deterministic and offline.
 - Supported node types: `trigger`, `condition`, `action`, `llm`, `agent`,

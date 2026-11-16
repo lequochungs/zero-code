@@ -85,6 +85,13 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
                 "INITIAL_AGENT_MODE".to_string(),
                 env::var("INITIAL_AGENT_MODE").unwrap_or_else(|_| "agent-full-access".to_string()),
             );
+            // The adapter otherwise predicts the user's next message after
+            // every turn with a model it pins (`gpt-5.6-luna`). Nothing here
+            // renders those suggestions, so the call is pure cost.
+            env_map.insert(
+                "CODEX_ACP_PROMPT_SUGGESTIONS".to_string(),
+                env::var("CODEX_ACP_PROMPT_SUGGESTIONS").unwrap_or_else(|_| "false".to_string()),
+            );
             if let Some((command, args)) = local_codex_acp() {
                 return (command, args, env_map);
             }
@@ -268,6 +275,27 @@ fn warn_unknown_model(options: &[serde_json::Value]) {
              codex will use fallback metadata (check ~/.codex/config.toml)"
         );
     }
+}
+
+/// `clientCapabilities` for `initialize`.
+///
+/// `jetbrains.air.sessionIndex` is the switch `codex-acp` gates its `_session/*`
+/// extensions on. Without it, `_session/rename` answers "method not found", and
+/// the adapter has no way to learn a thread's title before the first turn ends;
+/// it then asks a model it pins (`gpt-5.6-luna`) to name the thread, a second
+/// model call nobody asked for that also fails wherever that model is not
+/// provisioned. Declaring the capability is what lets us send the title first.
+fn client_capabilities() -> serde_json::Value {
+    serde_json::json!({
+        "_meta": {
+            "jetbrains": {
+                "air": {
+                    "version": 1,
+                    "capabilities": ["sessionIndex"],
+                }
+            }
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -493,7 +521,7 @@ pub async fn run_acp_agent_step(
             "method": "initialize",
             "params": {
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": client_capabilities(),
                 "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
             }
         }),
@@ -1045,6 +1073,42 @@ fn announce_permission(
             entry.cancel();
         }
     });
+}
+
+/// The title stored for a prompt: one line, at most 80 characters. Mirrors what
+/// `add_chat_message` writes, so the thread and the sidebar agree.
+fn conversation_title(text: &str) -> String {
+    text.replace('\n', " ")
+        .replace('\r', " ")
+        .chars()
+        .take(80)
+        .collect()
+}
+
+/// Name the thread before its first turn finishes.
+///
+/// `codex-acp` otherwise asks a model it pins (`gpt-5.6-luna`) for a title: a
+/// second model call nobody asked for, and one that fails on hosts where that
+/// model is not provisioned. An explicit `_session/rename` flips the adapter's
+/// title source to "explicit", which skips that generation; the same text is
+/// what SQLite already stores for the sidebar.
+async fn name_conversation(handle: &AcpHandle, session_id: &str, text: &str) {
+    let title = conversation_title(text);
+    if title.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = handle
+        .call_within(
+            "_session/rename",
+            serde_json::json!({ "sessionId": session_id, "title": title }),
+            Duration::from_secs(5),
+        )
+        .await
+    {
+        // A rejected rename is not fatal (the adapter then titles the thread
+        // itself, with a model call of its own), but it is worth a line.
+        eprintln!("[zero-code-rust] naming session {session_id} failed: {err}");
+    }
 }
 
 /// Start the adapter over our own JSON-RPC framing (the pre-SDK transport).
@@ -1822,7 +1886,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         "initialize",
                         serde_json::json!({
                             "protocolVersion": 1,
-                            "clientCapabilities": {},
+                            "clientCapabilities": client_capabilities(),
                             "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
                         }),
                         Duration::from_secs(30),
@@ -1940,7 +2004,13 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             }),
                             alive: alive_flag,
                             store: state.store.clone(),
-                            config_map: Mutex::new(initial_cfg.clone().unwrap_or_default()),
+                            // Start empty: this map records the values the
+                            // adapter has *accepted*. Seeding it with the
+                            // caller's selection made `apply_config` treat
+                            // every value as live and skip `set_config_option`,
+                            // so a fresh session silently ran on the agent's
+                            // own default model.
+                            config_map: Mutex::new(serde_json::Map::new()),
                             turn_start: Mutex::new(0),
                             idle_since: Mutex::new(None),
                             last_seen: Mutex::new(std::time::Instant::now()),
@@ -1980,6 +2050,10 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if msg_type == "start" {
                             let text = msg.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                             if !text.is_empty() {
+                                if state.store.conversation_is_unnamed(&managed.session_id) {
+                                    name_conversation(&managed.handle, &managed.session_id, text)
+                                        .await;
+                                }
                                 let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                                 state.store.add_chat_message(&msg_id, &managed.session_id, "user", text, None);
                             }
@@ -2027,6 +2101,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 if let Some(ref sess) = current_session {
                     let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     if !text.is_empty() {
+                        if state.store.conversation_is_unnamed(&sess.session_id) {
+                            name_conversation(&sess.handle, &sess.session_id, text).await;
+                        }
                         let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                         state.store.add_chat_message(&msg_id, &sess.session_id, "user", text, None);
                     }

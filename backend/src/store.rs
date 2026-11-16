@@ -859,6 +859,21 @@ impl WorkflowStore {
         }
     }
 
+    /// True until the first user message gives the conversation its name.
+    ///
+    /// The agent is told to keep that name as an explicit title, which also
+    /// stops the adapter from asking its own model for one.
+    pub fn conversation_is_unnamed(&self, conversation_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(1) FROM chat_messages WHERE conversation_id = ?1 AND kind = 'user'",
+            params![conversation_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count == 0)
+        .unwrap_or(true)
+    }
+
     pub fn get_chat_messages(&self, conversation_id: &str) -> Vec<ChatMessageRecord> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
@@ -969,6 +984,22 @@ mod chat_store_tests {
             reopened.get_conversation("s").expect("conversation").status,
             "idle"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_conversation_is_unnamed_until_its_first_user_turn() {
+        let path = temp_db("unnamed");
+        let store = WorkflowStore::open(&path);
+        store.upsert_conversation("s", "w", "", "codex", None, None, None, None, None, "idle");
+
+        assert!(store.conversation_is_unnamed("s"));
+        // Agent output does not name a thread; only a user turn does.
+        store.add_chat_message("a", "s", "agent", "hello", None);
+        assert!(store.conversation_is_unnamed("s"));
+        store.add_chat_message("u", "s", "user", "hi", None);
+        assert!(!store.conversation_is_unnamed("s"));
+
         std::fs::remove_file(&path).ok();
     }
 }
