@@ -79,7 +79,17 @@ async fn kill_acp_child(child: &mut Child) {
 fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
     let mut env_map = HashMap::new();
     match provider {
-        "agy" => ("agy".to_string(), vec!["acp".to_string()], env_map),
+        "agy" => {
+            if let Ok(raw) = env::var("WORKFLOW_ACP_AGY_CMD") {
+                let mut parts = raw.split_whitespace().map(str::to_string);
+                if let Some(command) = parts.next() {
+                    if !command.is_empty() {
+                        return (command, parts.collect(), env_map);
+                    }
+                }
+            }
+            ("agy".to_string(), vec!["acp".to_string()], env_map)
+        }
         _ => {
             env_map.insert(
                 "INITIAL_AGENT_MODE".to_string(),
@@ -1413,26 +1423,50 @@ impl ManagedAcpSession {
     /// restores its model/thinking instead of inheriting whatever the process
     /// happens to have.
     async fn apply_config(&self, config: &serde_json::Map<String, serde_json::Value>) {
-        let advertised: Vec<String> = self
-            .config_options
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|option| option.get("id").and_then(|v| v.as_str()))
-            .map(str::to_string)
-            .collect();
-        for (config_id, value) in config {
+        let mut keys: Vec<&String> = config.keys().collect();
+        // Set model first so adapter can update dependent options like thought_level/reasoning_effort
+        keys.sort_by(|a, b| {
+            if a.as_str() == "model" {
+                std::cmp::Ordering::Less
+            } else if b.as_str() == "model" {
+                std::cmp::Ordering::Greater
+            } else {
+                a.cmp(b)
+            }
+        });
+
+        for config_id in keys {
+            let Some(value) = config.get(config_id) else {
+                continue;
+            };
             let Some(value_str) = value.as_str() else {
                 continue;
             };
-            // A stored value for an option this adapter no longer offers can
-            // never apply; asking anyway just earns an "Invalid params".
-            if !advertised.is_empty() && !advertised.iter().any(|id| id == config_id) {
+
+            // Map reasoning_effort <-> thought_level based on provider
+            let actual_id = if self.provider == "agy" && config_id == "reasoning_effort" {
+                "thought_level"
+            } else if self.provider == "codex" && config_id == "thought_level" {
+                "reasoning_effort"
+            } else {
+                config_id.as_str()
+            };
+
+            // Re-check advertised options dynamically because setting model can reveal thought_level
+            let is_advertised = {
+                let current_opts = self.config_options.lock().unwrap();
+                current_opts.is_empty()
+                    || current_opts.iter().any(|option| {
+                        option.get("id").and_then(|v| v.as_str()) == Some(actual_id)
+                    })
+            };
+            if !is_advertised {
                 continue;
             }
+
             // `config_map` only ever records a value after the adapter accepted
             // it, so an unchanged value is already live in the process.
-            let applied = self.config_map.lock().unwrap().get(config_id) == Some(value);
+            let applied = self.config_map.lock().unwrap().get(actual_id) == Some(value);
             if applied {
                 continue;
             }
@@ -1442,7 +1476,7 @@ impl ManagedAcpSession {
                     "session/set_config_option",
                     serde_json::json!({
                         "sessionId": self.session_id,
-                        "configId": config_id,
+                        "configId": actual_id,
                         "value": value_str,
                     }),
                     Duration::from_secs(10),
@@ -1454,10 +1488,13 @@ impl ManagedAcpSession {
                     if !next_options.is_empty() {
                         *self.config_options.lock().unwrap() = next_options;
                     }
-                    self.remember_config(config_id, value);
+                    self.remember_config(actual_id, value);
+                    if actual_id != config_id {
+                        self.remember_config(config_id, value);
+                    }
                 }
                 Err(err) => eprintln!(
-                    "[zero-code-rust] set_config_option {config_id}={value_str} failed: {err}"
+                    "[zero-code-rust] set_config_option {actual_id}={value_str} failed: {err}"
                 ),
             }
         }
@@ -1526,6 +1563,7 @@ impl ManagedAcpSession {
             let thinking = map
                 .get("reasoning_effort")
                 .or_else(|| map.get("thinking"))
+                .or_else(|| map.get("thought_level"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             (model, thinking, serde_json::Value::Object(map.clone()).to_string())
@@ -1964,7 +2002,11 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             .and_then(|v| v.as_str());
                         let initial_thinking = initial_cfg
                             .as_ref()
-                            .and_then(|c| c.get("reasoning_effort").or_else(|| c.get("thinking")))
+                            .and_then(|c| {
+                                c.get("reasoning_effort")
+                                    .or_else(|| c.get("thinking"))
+                                    .or_else(|| c.get("thought_level"))
+                            })
                             .and_then(|v| v.as_str());
                         let initial_cfg_json = initial_cfg
                             .as_ref()

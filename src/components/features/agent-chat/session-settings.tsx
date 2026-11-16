@@ -22,6 +22,8 @@ export interface SessionSettingsProps {
   models?: AgentModelOption[];
   /** True while the agent is being asked which models it offers. */
   loading?: boolean;
+  /** Active provider id (e.g. "codex", "agy"). */
+  provider?: string;
   onChange: (configId: string, value: string) => void;
   /** Forget a value the new model no longer supports. */
   onClear: (configId: string) => void;
@@ -52,21 +54,54 @@ function selected(
   return typeof option.currentValue === "string" ? option.currentValue : "";
 }
 
-/** `gpt-6.1-sol[high]` → base model + reasoning level. */
-function splitModel(modelId: string): { base: string; effort: string | null } {
-  const match = /^(.*)\[([^\]]+)\]$/.exec(modelId);
-  return match
-    ? { base: match[1], effort: match[2] }
-    : { base: modelId, effort: null };
-}
-
 /** The reasoning levels one model accepts, in the agent's own order. */
 function effortsFor(models: AgentModelOption[], model: string): string[] {
   const levels: string[] = [];
+  const modelLower = model.toLowerCase();
   for (const entry of models) {
-    const { base, effort } = splitModel(entry.modelId);
-    if (base !== model || !effort || levels.includes(effort)) continue;
-    levels.push(effort);
+    // 1. Bracket syntax: gpt-6.1-sol[high] (Codex)
+    const bracketMatch = /^(.*)\[([^\]]+)\]$/.exec(entry.modelId);
+    if (bracketMatch) {
+      const base = bracketMatch[1].toLowerCase();
+      const effort = bracketMatch[2].toLowerCase();
+      if (base === modelLower && !levels.includes(effort)) {
+        levels.push(effort);
+      }
+      continue;
+    }
+    // 2. Dash syntax in name or modelId: claude-sonnet-5-5-high (AGY)
+    const idOrName = entry.name?.includes("(")
+      ? entry.modelId
+      : entry.name || entry.modelId;
+    const dashMatch = /^(.*)-(minimal|low|medium|high|xhigh|max|ultra)$/i.exec(
+      idOrName,
+    );
+    if (dashMatch) {
+      const base = dashMatch[1].toLowerCase();
+      const effort = dashMatch[2].toLowerCase();
+      if (
+        (base === modelLower ||
+          entry.name.toLowerCase().startsWith(modelLower)) &&
+        !levels.includes(effort)
+      ) {
+        levels.push(effort);
+      }
+      continue;
+    }
+    // 3. Parentheses syntax in name: Gemini 3.8 Flash (High) (AGY)
+    const parenMatch =
+      /^(.*)\s*\((minimal|low|medium|high|xhigh|max|ultra)\)$/i.exec(
+        entry.name,
+      );
+    if (parenMatch) {
+      const effort = parenMatch[2].toLowerCase();
+      if (
+        entry.modelId.toLowerCase().startsWith(modelLower) &&
+        !levels.includes(effort)
+      ) {
+        levels.push(effort);
+      }
+    }
   }
   return levels;
 }
@@ -105,6 +140,7 @@ export function SessionSettings({
   config,
   models: catalog = [],
   loading = false,
+  provider,
   onChange,
   onClear,
 }: SessionSettingsProps) {
@@ -137,7 +173,9 @@ export function SessionSettings({
       ? effortsFor(catalog, currentModel)
       : (effortOption?.options.map((choice) => choice.value) ?? []);
   const reasoningAvailable = efforts.length > 0;
-  const effortId = effortOption?.id ?? "reasoning_effort";
+  const effortId =
+    effortOption?.id ??
+    (provider === "agy" ? "thought_level" : "reasoning_effort");
   const currentEffortName = reasoningAvailable
     ? (EFFORT_LABELS[currentEffort] ?? currentEffort)
     : "";

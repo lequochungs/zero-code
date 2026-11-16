@@ -416,6 +416,7 @@ export function AgentChatPanel({
               config={config}
               models={session?.models ?? []}
               loading={session?.configStatus === "loading"}
+              provider={provider}
               onChange={(configId, value) =>
                 actions.setConfig(activeKey, configId, value)
               }
