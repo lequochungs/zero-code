@@ -38,7 +38,7 @@ fn catalog_cache() -> &'static Mutex<HashMap<String, (Instant, serde_json::Value
     CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn spawn_acp_command(
+fn spawn_acp_command(
     cmd_name: &str,
     args: &[String],
     cwd: &str,
@@ -62,7 +62,7 @@ pub(crate) fn spawn_acp_command(
     cmd.spawn()
 }
 
-pub(crate) async fn kill_acp_child(child: &mut Child) {
+async fn kill_acp_child(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = std::process::Command::new("kill")
@@ -72,7 +72,7 @@ pub(crate) async fn kill_acp_child(child: &mut Child) {
     let _ = child.kill().await;
 }
 
-pub(crate) fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
+fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
     let mut env_map = HashMap::new();
     match provider {
         "agy" => ("agy".to_string(), vec!["acp".to_string()], env_map),
@@ -186,16 +186,6 @@ fn normalize_models(raw: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
         out.push(obj);
     }
     out
-}
-
-/// Copy the history the agent CLIs keep on disk into our own store.
-pub async fn migrate_chat_history(State(state): State<Arc<AppState>>) -> Response {
-    let mut imported = 0;
-    for workspace in state.workspaces.list() {
-        imported += crate::chat_migrate::migrate_workspace(&state.store, &workspace.id, &workspace.path)
-            .await;
-    }
-    Json(serde_json::json!({ "imported": imported })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -312,22 +302,12 @@ pub async fn get_agent_sessions(
         )
             .into_response();
     };
-    let Some(workspace) = state.workspaces.get(&ws_id) else {
+    if state.workspaces.get(&ws_id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Workspace not found" })),
         )
             .into_response();
-    };
-
-    // First listing of a folder also absorbs history that only exists on disk.
-    {
-        let store = state.store.clone();
-        let (id, path) = (ws_id.clone(), workspace.path.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::chat_migrate::ensure_codex_workspace(&store, &id, &path);
-        })
-        .await;
     }
 
     // The sidebar reads our own store: the agent CLIs are only asked to run a
@@ -660,22 +640,7 @@ fn merge_tool_update(target: &mut serde_json::Value, update: &serde_json::Value)
 ///
 /// Streamed chunks become at most one message per contiguous kind, tool calls
 /// keep their final merged payload, and both stay in the order they happened.
-pub(crate) fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<String>)> {
-    turn_rows_impl(updates, false)
-}
-
-/// Same merge rules, but keeps the prompts too: a replayed transcript carries
-/// its user turns, while the live socket sends them as `start`/`message`.
-pub(crate) fn turn_rows_with_user(
-    updates: &[serde_json::Value],
-) -> Vec<(String, String, Option<String>)> {
-    turn_rows_impl(updates, true)
-}
-
-fn turn_rows_impl(
-    updates: &[serde_json::Value],
-    include_user: bool,
-) -> Vec<(String, String, Option<String>)> {
+fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<String>)> {
     let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
     let mut pending: Option<(String, String)> = None;
     let mut tools: Vec<(String, serde_json::Value)> = Vec::new();
@@ -690,18 +655,6 @@ fn turn_rows_impl(
     for u in updates {
         let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
-            "user_message_chunk" if include_user => {
-                let text = u
-                    .get("content")
-                    .and_then(|c| c.get("text"))
-                    .and_then(|t| t.as_str())
-                    .unwrap_or("");
-                if text.trim().is_empty() {
-                    continue;
-                }
-                flush_pending(&mut pending, &mut rows);
-                rows.push(("user".to_string(), text.trim().to_string(), None));
-            }
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let role = if kind == "agent_thought_chunk" { "thought" } else { "agent" };
                 let text = u
@@ -989,13 +942,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if let Some(workspace) = state.workspaces.get(&ws_id) {
-                    let store = state.store.clone();
-                    let (id, path) = (ws_id.clone(), workspace.path.clone());
-                    let _ = tokio::task::spawn_blocking(move || {
-                        crate::chat_migrate::ensure_codex_workspace(&store, &id, &path);
-                    })
-                    .await;
+                if state.workspaces.get(&ws_id).is_some() {
                     // Same source as the REST endpoint: our own store. An
                     // in-memory session that is still streaming is the only
                     // thing that can make a stored row "running".

@@ -882,88 +882,6 @@ impl WorkflowStore {
         rows.filter_map(|r| r.ok()).collect()
     }
 
-    /// Insert a conversation exactly as an old transcript recorded it.
-    /// Existing rows win, so re-running an import never rewrites history.
-    #[allow(clippy::too_many_arguments)]
-    pub fn import_conversation(
-        &self,
-        id: &str,
-        workspace_id: &str,
-        provider: &str,
-        model: Option<&str>,
-        thinking: Option<&str>,
-        config: Option<&str>,
-        created_at: i64,
-        updated_at: i64,
-    ) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO chat_conversations
-                (id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at)
-             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, NULL, NULL, 'idle', ?7, ?8)",
-            params![id, workspace_id, provider, model, thinking, config, created_at, updated_at],
-        );
-        // A row can exist without a transcript when a thread was merely opened
-        // before the import ran; adopt its metadata instead of leaving it blank.
-        let _ = conn.execute(
-            "UPDATE chat_conversations
-                SET provider = ?2,
-                    model = COALESCE(?3, model),
-                    thinking = COALESCE(?4, thinking),
-                    config = COALESCE(?5, config),
-                    created_at = ?6,
-                    updated_at = ?7
-              WHERE id = ?1
-                AND NOT EXISTS (SELECT 1 FROM chat_messages WHERE conversation_id = ?1)",
-            params![id, provider, model, thinking, config, created_at, updated_at],
-        );
-    }
-
-    pub fn conversation_has_messages(&self, id: &str) -> bool {
-        let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE conversation_id = ?1)",
-            params![id],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count == 1)
-        .unwrap_or(false)
-    }
-
-    pub fn import_conversation_title(&self, id: &str, title: &str) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "UPDATE chat_conversations SET title = ?1 WHERE id = ?2 AND (title IS NULL OR title = '')",
-            params![title, id],
-        );
-    }
-
-    /// Append one message with the timestamp the transcript recorded.
-    pub fn import_chat_message(
-        &self,
-        id: &str,
-        conversation_id: &str,
-        kind: &str,
-        text: &str,
-        metadata: Option<&str>,
-        created_at: i64,
-    ) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO chat_messages (id, conversation_id, kind, text, metadata, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, conversation_id, kind, text, metadata, created_at],
-        );
-        if kind == "user" {
-            let _ = conn.execute(
-                "UPDATE chat_conversations
-                   SET title = substr(replace(replace(?1, char(10), ' '), char(13), ' '), 1, 80)
-                 WHERE id = ?2 AND (title IS NULL OR title = '')",
-                params![text, conversation_id],
-            );
-        }
-    }
-
     pub fn delete_conversation(&self, id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute("DELETE FROM chat_messages WHERE conversation_id = ?1", params![id]);
@@ -1026,33 +944,6 @@ mod chat_store_tests {
         assert_eq!(store.list_conversations_for_workspace("ws-1").len(), 1);
         assert!(store.delete_conversation("sess-1"));
         assert!(store.get_chat_messages("sess-1").is_empty());
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn import_adopts_a_row_left_behind_by_opening_a_thread() {
-        let path = temp_db("adopt");
-        let store = WorkflowStore::open(&path);
-        // Reopening a thread before the import ran used to create a bare row.
-        store.upsert_conversation("s1", "w", "", "codex", None, None, None, None, None, "idle");
-
-        store.import_conversation(
-            "s1", "w", "codex", Some("gpt-6.1-sol"), Some("high"), None, 1000, 2000,
-        );
-        let conv = store.get_conversation("s1").expect("conversation");
-        assert_eq!(conv.model.as_deref(), Some("gpt-6.1-sol"));
-        assert_eq!(conv.thinking.as_deref(), Some("high"));
-        assert_eq!((conv.created_at, conv.updated_at), (1000, 2000));
-        assert!(!store.conversation_has_messages("s1"));
-
-        // Once a transcript exists the import must leave the row alone.
-        store.import_chat_message("m1", "s1", "user", "hello", None, 1000);
-        assert!(store.conversation_has_messages("s1"));
-        store.import_conversation(
-            "s1", "w", "codex", Some("other"), None, None, 5000, 6000,
-        );
-        let conv = store.get_conversation("s1").expect("conversation");
-        assert_eq!(conv.model.as_deref(), Some("gpt-6.1-sol"));
         std::fs::remove_file(&path).ok();
     }
 

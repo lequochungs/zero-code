@@ -379,7 +379,6 @@ npm run auth -- <username> <password>
 | `GET`    | `/api/agent/sessions`               | List stored conversations for a workspace (SQLite)      |
 | `GET`    | `/api/chat/conversations/:id`       | Conversation row: model, thinking level, status         |
 | `GET`    | `/api/chat/conversations/:id/messages` | Stored transcript for one conversation               |
-| `POST`   | `/api/chat/migrate`                 | Import the agent CLIs' on-disk history into SQLite      |
 | `GET`    | `/api/cua/status`                   | Get TryCua Desktop VM status and viewer connection info |
 | `POST`   | `/api/cua/action`                   | Container actions: `pull`, `start`, `stop`, `restart`   |
 | `GET`    | `/api/cua/frame`                    | Fetch single JPEG screenshot frame                      |

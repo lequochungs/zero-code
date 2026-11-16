@@ -1,6 +1,5 @@
 mod acp;
 mod auth;
-mod chat_migrate;
 mod cua;
 mod executor;
 mod store;
@@ -206,18 +205,9 @@ async fn main() {
         data_dir,
         build_dir,
         auth,
-        workspaces: workspaces.clone(),
+        workspaces,
         store: store.clone(),
     });
-
-    // Old threads only exist inside the agent CLIs; copy them over once so the
-    // sidebar no longer has to ask those CLIs what history exists.
-    let workspace_list: Vec<(String, String)> = workspaces
-        .list()
-        .into_iter()
-        .map(|workspace| (workspace.id, workspace.path))
-        .collect();
-    chat_migrate::spawn(store.clone(), workspace_list);
 
     let app = Router::new()
         // Auth
@@ -248,7 +238,6 @@ async fn main() {
             get(acp::get_chat_conversation).delete(acp::delete_chat_conversation),
         )
         .route("/api/chat/conversations/{id}/messages", get(acp::get_chat_messages))
-        .route("/api/chat/migrate", post(acp::migrate_chat_history))
         // TryCua Desktop VM
         .route("/api/cua/status", get(cua::handle_cua_status))
         .route("/api/cua/action", post(cua::handle_cua_action))
