@@ -238,6 +238,38 @@ fn normalize_models(raw: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
     out
 }
 
+/// A model the adapter does not list makes codex fall back to generic metadata
+/// (usually slower, sometimes a different wire shape). Say so instead of
+/// running quiet: this is how a stale `model` in `~/.codex/config.toml` hides.
+fn unknown_model(options: &[serde_json::Value]) -> Option<String> {
+    let Some(option) = options
+        .iter()
+        .find(|o| o.get("id").and_then(|v| v.as_str()) == Some("model"))
+    else {
+        return None;
+    };
+    let Some(current) = option.get("currentValue").and_then(|v| v.as_str()) else {
+        return None;
+    };
+    let choices = option.get("options").and_then(|v| v.as_array());
+    let Some(choices) = choices.filter(|c| !c.is_empty()) else {
+        return None;
+    };
+    let known = choices
+        .iter()
+        .any(|choice| choice.get("value").and_then(|v| v.as_str()) == Some(current));
+    (!known).then(|| current.to_string())
+}
+
+fn warn_unknown_model(options: &[serde_json::Value]) {
+    if let Some(current) = unknown_model(options) {
+        eprintln!(
+            "[zero-code-rust] model {current:?} is not in the agent's model list; \
+             codex will use fallback metadata (check ~/.codex/config.toml)"
+        );
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ConfigQuery {
     provider: Option<String>,
@@ -306,6 +338,7 @@ pub async fn get_agent_config(Query(q): Query<ConfigQuery>) -> Response {
                 if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
                     if let Some(res) = val.get("result") {
                         let config_options = normalize_config_options(res.get("configOptions"));
+                        warn_unknown_model(&config_options);
                         let models = normalize_models(res.get("models"));
                         result_payload = serde_json::json!({
                             "configOptions": config_options,
@@ -1936,6 +1969,36 @@ pub async fn delete_chat_conversation(
 #[cfg(test)]
 mod tests {
     use super::turn_rows;
+
+    fn model_option(model: &str, choices: &[&str]) -> Vec<serde_json::Value> {
+        vec![serde_json::json!({
+            "id": "model",
+            "currentValue": model,
+            "options": choices
+                .iter()
+                .map(|value| serde_json::json!({ "value": value }))
+                .collect::<Vec<_>>(),
+        })]
+    }
+
+    #[test]
+    fn flags_a_model_the_agent_does_not_offer() {
+        // Exactly the case that wasted a run: a model id from a stale config.
+        assert_eq!(
+            super::unknown_model(&model_option("gpt-5.6-luna", &["gpt-6.1-sol"])),
+            Some("gpt-5.6-luna".to_string())
+        );
+    }
+
+    #[test]
+    fn accepts_a_listed_model_and_an_empty_catalogue() {
+        assert_eq!(
+            super::unknown_model(&model_option("gpt-6.1-sol", &["gpt-6.1-sol"])),
+            None
+        );
+        // An adapter that advertises no choices cannot be checked.
+        assert_eq!(super::unknown_model(&model_option("anything", &[])), None);
+    }
 
     fn chunk(kind: &str, text: &str) -> serde_json::Value {
         serde_json::json!({
