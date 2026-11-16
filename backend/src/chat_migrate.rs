@@ -20,6 +20,23 @@ use std::time::Duration;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Import every registered workspace in the background; never blocks startup.
+/// Import a workspace's Codex rollouts at most once per process.
+///
+/// Cheap enough to call from a listing request: it only reads each rollout's
+/// header line and skips threads that already have a transcript.
+pub fn ensure_codex_workspace(store: &WorkflowStore, workspace_id: &str, path: &str) {
+    static DONE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let done = DONE.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    if !done.lock().unwrap().insert(workspace_id.to_string()) {
+        return;
+    }
+    let imported = migrate_codex(store, &[(workspace_id.to_string(), path.to_string())]);
+    if imported > 0 {
+        println!("[chat-migrate] codex: imported {imported} conversations for {workspace_id}");
+    }
+}
+
 pub fn spawn(store: Arc<WorkflowStore>, workspaces: Vec<(String, String)>) {
     tokio::spawn(async move {
         let store_blocking = store.clone();
@@ -163,7 +180,7 @@ fn migrate_codex(store: &WorkflowStore, workspaces: &[(String, String)]) -> usiz
             let Ok(cwd) = std::fs::canonicalize(&session.cwd) else {
                 continue;
             };
-            if cwd != want || store.get_conversation(&session.id).is_some() {
+            if cwd != want || store.conversation_has_messages(&session.id) {
                 continue;
             }
             if import_codex_file(store, workspace_id, file, &session) {
@@ -470,7 +487,7 @@ async fn import_via_adapter(
             .get("cwd")
             .and_then(|v| v.as_str())
             .map_or(true, |cwd| cwd == workspace_path);
-        if !same_folder || store.get_conversation(session_id).is_some() {
+        if !same_folder || store.conversation_has_messages(session_id) {
             continue;
         }
 

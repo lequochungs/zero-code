@@ -312,12 +312,22 @@ pub async fn get_agent_sessions(
         )
             .into_response();
     };
-    if state.workspaces.get(&ws_id).is_none() {
+    let Some(workspace) = state.workspaces.get(&ws_id) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Workspace not found" })),
         )
             .into_response();
+    };
+
+    // First listing of a folder also absorbs history that only exists on disk.
+    {
+        let store = state.store.clone();
+        let (id, path) = (ws_id.clone(), workspace.path.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::chat_migrate::ensure_codex_workspace(&store, &id, &path);
+        })
+        .await;
     }
 
     // The sidebar reads our own store: the agent CLIs are only asked to run a
@@ -979,7 +989,13 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if state.workspaces.get(&ws_id).is_some() {
+                if let Some(workspace) = state.workspaces.get(&ws_id) {
+                    let store = state.store.clone();
+                    let (id, path) = (ws_id.clone(), workspace.path.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::chat_migrate::ensure_codex_workspace(&store, &id, &path);
+                    })
+                    .await;
                     // Same source as the REST endpoint: our own store. An
                     // in-memory session that is still streaming is the only
                     // thing that can make a stored row "running".
