@@ -241,6 +241,13 @@ impl WorkflowStore {
         )
         .expect("failed to initialize SQLite tables");
 
+        // Nothing can be running yet: this process owns the in-memory sessions.
+        // A leftover "running" row would make the UI spin forever again.
+        let _ = conn.execute(
+            "UPDATE chat_conversations SET status = 'idle' WHERE status <> 'idle'",
+            [],
+        );
+
         Arc::new(Self {
             conn: Mutex::new(conn),
         })
@@ -714,7 +721,10 @@ impl WorkflowStore {
             "INSERT INTO chat_conversations (id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
              ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
+                title = CASE
+                    WHEN excluded.title IS NULL OR excluded.title = '' THEN chat_conversations.title
+                    ELSE excluded.title
+                END,
                 provider = excluded.provider,
                 model = COALESCE(excluded.model, chat_conversations.model),
                 thinking = COALESCE(excluded.thinking, chat_conversations.thinking),
@@ -839,6 +849,14 @@ impl WorkflowStore {
             "UPDATE chat_conversations SET updated_at = ?1 WHERE id = ?2",
             params![now, conversation_id],
         );
+        if kind == "user" {
+            let _ = conn.execute(
+                "UPDATE chat_conversations
+                   SET title = substr(replace(replace(?1, char(10), ' '), char(13), ' '), 1, 80)
+                 WHERE id = ?2 AND (title IS NULL OR title = '')",
+                params![text, conversation_id],
+            );
+        }
     }
 
     pub fn get_chat_messages(&self, conversation_id: &str) -> Vec<ChatMessageRecord> {
@@ -846,7 +864,7 @@ impl WorkflowStore {
         let mut stmt = conn
             .prepare(
                 "SELECT id, conversation_id, kind, text, metadata, created_at
-                 FROM chat_messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+                 FROM chat_messages WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC",
             )
             .unwrap();
         let rows = stmt
@@ -871,5 +889,86 @@ impl WorkflowStore {
             .execute("DELETE FROM chat_conversations WHERE id = ?1", params![id])
             .unwrap_or(0);
         affected > 0
+    }
+}
+
+#[cfg(test)]
+mod chat_store_tests {
+    use super::WorkflowStore;
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("zero-code-{tag}-{nanos}.db"))
+    }
+
+    #[test]
+    fn round_trips_conversation_with_model_and_thinking() {
+        let path = temp_db("conv");
+        let store = WorkflowStore::open(&path);
+
+        store.upsert_conversation(
+            "sess-1",
+            "ws-1",
+            "",
+            "codex",
+            Some("gpt-5"),
+            Some("high"),
+            Some(r#"{"model":"gpt-5"}"#),
+            Some("[]"),
+            Some("[]"),
+            "idle",
+        );
+
+        let conv = store.get_conversation("sess-1").expect("conversation");
+        assert_eq!(conv.workspace_id, "ws-1");
+        assert_eq!(conv.model.as_deref(), Some("gpt-5"));
+        assert_eq!(conv.thinking.as_deref(), Some("high"));
+
+        // The first user prompt becomes the title.
+        store.add_chat_message("u1", "sess-1", "user", "Fix the chart bug", None);
+        let conv = store.get_conversation("sess-1").expect("conversation");
+        assert_eq!(conv.title, "Fix the chart bug");
+
+        // Reopening must not clobber it, and must not lose the model either.
+        store.upsert_conversation(
+            "sess-1", "ws-1", "", "codex", None, None, None, None, None, "idle",
+        );
+        let conv = store.get_conversation("sess-1").expect("conversation");
+        assert_eq!(conv.title, "Fix the chart bug");
+        assert_eq!(conv.model.as_deref(), Some("gpt-5"));
+        assert_eq!(conv.thinking.as_deref(), Some("high"));
+
+        assert_eq!(store.list_conversations_for_workspace("ws-1").len(), 1);
+        assert!(store.delete_conversation("sess-1"));
+        assert!(store.get_chat_messages("sess-1").is_empty());
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn keeps_transcript_order_and_resets_stale_running_status() {
+        let path = temp_db("msgs");
+        let store = WorkflowStore::open(&path);
+        store.upsert_conversation("s", "w", "t", "codex", None, None, None, None, None, "running");
+        store.add_chat_message("a", "s", "user", "hi", None);
+        store.add_chat_message("b", "s", "agent", "hello", None);
+
+        let kinds: Vec<String> = store
+            .get_chat_messages("s")
+            .into_iter()
+            .map(|m| format!("{}:{}", m.kind, m.text))
+            .collect();
+        assert_eq!(kinds, vec!["user:hi", "agent:hello"]);
+
+        // A fresh process owns the sessions: leftover "running" is stale.
+        drop(store);
+        let reopened = WorkflowStore::open(&path);
+        assert_eq!(
+            reopened.get_conversation("s").expect("conversation").status,
+            "idle"
+        );
+        std::fs::remove_file(&path).ok();
     }
 }

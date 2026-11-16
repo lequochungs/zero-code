@@ -1,6 +1,10 @@
 import { create } from "zustand";
 import { fetchAgentConfig } from "../api/agent-config";
-import { fetchChatConversation, fetchChatMessages } from "../api/workspaces";
+import {
+  fetchChatConversation,
+  fetchChatMessages,
+  type ChatMessageDetail,
+} from "../api/workspaces";
 import type {
   AgentClientMessage,
   AgentConfigOption,
@@ -279,6 +283,44 @@ function valuesOf(options: AgentConfigOption[]): Record<string, string> {
     }
   }
   return values;
+}
+
+/**
+ * Rebuild a transcript from rows stored in SQLite, using the same reducers as
+ * the live socket (`appendChunk` for text, `upsertTool` for tool calls), so a
+ * reopened thread renders identically without replaying thousand updates.
+ */
+function entriesFromStore(messages: ChatMessageDetail[]): ChatEntry[] {
+  let entries: ChatEntry[] = [];
+  for (const message of messages) {
+    const at = message.created_at || Date.now();
+    if (message.kind === "tool") {
+      let meta: Record<string, unknown> | null = null;
+      try {
+        meta = message.metadata
+          ? (JSON.parse(message.metadata) as Record<string, unknown>)
+          : null;
+      } catch {
+        meta = null;
+      }
+      if (meta) entries = upsertTool(entries, meta, at);
+      continue;
+    }
+    if (message.kind === "agent" || message.kind === "thought") {
+      if (!message.text) continue;
+      entries = appendChunk(entries, message.kind, message.text);
+      continue;
+    }
+    entries = [
+      ...entries,
+      {
+        id: message.id,
+        kind: message.kind === "user" ? "user" : "error",
+        text: message.text,
+      },
+    ];
+  }
+  return entries;
 }
 
 /** Merge streamed chunks into the trailing message of the same kind. */
@@ -791,6 +833,53 @@ export const useChatStore = create<ChatStore>((set, get) => {
     }
   };
 
+  /**
+   * Fill a session from the backend's own SQLite transcript: messages, the
+   * selected model/thinking level, and whether the turn is still running.
+   */
+  const hydrateFromStore = (key: string, sessionId: string) => {
+    void Promise.all([
+      fetchChatConversation(sessionId).catch(() => null),
+      fetchChatMessages(sessionId).catch(() => null),
+    ]).then(([conversation, messages]) => {
+      const conv = conversation?.conversation;
+      const rows = messages?.messages;
+      if (!conv && !rows?.length) return;
+      update(key, (current) => {
+        const parse = <T>(raw: string | null | undefined, fallback: T): T => {
+          if (!raw) return fallback;
+          try {
+            return JSON.parse(raw) as T;
+          } catch {
+            return fallback;
+          }
+        };
+        const entries = rows?.length ? entriesFromStore(rows) : current.entries;
+        const running = conv ? conv.status === "running" : current.running;
+        return {
+          ...current,
+          sessionId: conv?.id ?? current.sessionId,
+          running,
+          activity: running ? (current.activity ?? "Working…") : null,
+          resuming: null,
+          provider:
+            (conv?.provider as AgentProviderId | undefined) ?? current.provider,
+          config: parse<Record<string, string>>(conv?.config, current.config),
+          configOptions: parse<AgentConfigOption[]>(
+            conv?.config_options,
+            current.configOptions,
+          ),
+          models: parse<AgentModelOption[]>(conv?.models, current.models),
+          catalogProvider:
+            conv?.config_options && current.catalogProvider === null
+              ? ((conv.provider as AgentProviderId | undefined) ?? null)
+              : current.catalogProvider,
+          entries,
+        };
+      });
+    });
+  };
+
   const send = (key: string, message: AgentClientMessage) => {
     const socket = sockets.get(key);
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -945,80 +1034,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         rememberSession(workspaceId, { sessionId, provider });
       }
 
-      // Fast-load from backend SQLite DB (messages, config, model, thinking, status)
-      void Promise.all([
-        fetchChatConversation(sessionId).catch(() => null),
-        fetchChatMessages(sessionId).catch(() => null),
-      ]).then(([convRes, msgsRes]) => {
-        if (convRes?.conversation || msgsRes?.messages) {
-          update(key, (curr) => {
-            const conv = convRes?.conversation;
-            const msgs = msgsRes?.messages ?? [];
-            const parsedConfig = conv?.config
-              ? (JSON.parse(conv.config) as Record<string, string>)
-              : curr.config;
-            const parsedConfigOptions = conv?.config_options
-              ? (JSON.parse(conv.config_options) as AgentConfigOption[])
-              : curr.configOptions;
-            const parsedModels = conv?.models
-              ? (JSON.parse(conv.models) as AgentModelOption[])
-              : curr.models;
-
-            const dbEntries: ChatEntry[] = msgs.map((m) => {
-              let parsedMeta: Record<string, unknown> | null = null;
-              if (m.metadata) {
-                try {
-                  parsedMeta = JSON.parse(m.metadata) as Record<
-                    string,
-                    unknown
-                  >;
-                } catch {
-                  // ignore
-                }
-              }
-              if (m.kind === "tool") {
-                return {
-                  id: m.id,
-                  kind: "tool",
-                  toolCallId: (parsedMeta?.toolCallId as string) || m.id,
-                  title: (parsedMeta?.title as string) || "Tool call",
-                  status:
-                    (parsedMeta?.status as
-                      "pending" | "running" | "completed" | "failed") ||
-                    "completed",
-                  startedAt: m.created_at,
-                  completedAt: m.created_at,
-                  command: parsedMeta?.command as string | undefined,
-                  output: parsedMeta?.output as string | undefined,
-                };
-              }
-              return {
-                id: m.id,
-                kind:
-                  m.kind === "user"
-                    ? "user"
-                    : m.kind === "thought"
-                      ? "thought"
-                      : m.kind === "error"
-                        ? "error"
-                        : "agent",
-                text: m.text,
-              };
-            });
-
-            return {
-              ...curr,
-              sessionId,
-              running: conv?.status === "running",
-              activity: conv?.status === "running" ? "Working…" : null,
-              config: parsedConfig,
-              configOptions: parsedConfigOptions,
-              models: parsedModels,
-              entries: dbEntries.length > 0 ? dbEntries : curr.entries,
-            };
-          });
-        }
-      });
+      hydrateFromStore(key, sessionId);
 
       connect(key);
       send(key, {
@@ -1082,10 +1098,11 @@ export const useChatStore = create<ChatStore>((set, get) => {
         update(key, (current) => ({
           ...current,
           provider: stored.provider,
-          running: true,
-          activity: "Opening previous conversation…",
           resuming: stored.sessionId,
         }));
+        // A reopened thread is history, not work in progress: read it from
+        // the store instead of spinning "Working…" until the agent replays.
+        hydrateFromStore(key, stored.sessionId);
         send(key, {
           type: "resume",
           workspaceId,

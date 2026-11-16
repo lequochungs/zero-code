@@ -177,6 +177,9 @@ export class WorkflowStore {
         FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_chat_messages_conv ON chat_messages(conversation_id, created_at ASC);
+
+      -- Nothing is running yet: this process owns the in-memory sessions.
+      UPDATE chat_conversations SET status = 'idle' WHERE status <> 'idle';
     `);
 
     const countRow = this.db

@@ -707,6 +707,96 @@ fn build_prompt_blocks(msg: &serde_json::Value, text_key: &str) -> Vec<serde_jso
     blocks
 }
 
+/// Fold an incremental `tool_call_update` into the tool call recorded so far.
+fn merge_tool_update(target: &mut serde_json::Value, update: &serde_json::Value) {
+    let (Some(t), Some(u)) = (target.as_object_mut(), update.as_object()) else {
+        return;
+    };
+    for (key, value) in u {
+        if value.is_null() {
+            continue;
+        }
+        if key == "content" {
+            // Content arrives as incremental item arrays; keep the latest one
+            // that actually carries items.
+            if value.as_array().map(|a| !a.is_empty()).unwrap_or(true) {
+                t.insert("content".to_string(), value.clone());
+            }
+            continue;
+        }
+        t.insert(key.clone(), value.clone());
+    }
+}
+
+/// Collapse one turn of ACP updates into the rows worth persisting.
+///
+/// Streamed chunks become at most one message per contiguous kind, tool calls
+/// keep their final merged payload, and both stay in the order they happened.
+fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<String>)> {
+    let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut pending: Option<(String, String)> = None;
+    let mut tools: Vec<(String, serde_json::Value)> = Vec::new();
+
+    let flush_pending = |pending: &mut Option<(String, String)>,
+                         rows: &mut Vec<(String, String, Option<String>)>| {
+        if let Some(p) = pending.take() {
+            rows.push((p.0, p.1, None));
+        }
+    };
+
+    for u in updates {
+        let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
+        match kind {
+            "agent_message_chunk" | "agent_thought_chunk" => {
+                let role = if kind == "agent_thought_chunk" { "thought" } else { "agent" };
+                let text = u
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let same_kind = matches!(&pending, Some((k, _)) if k == role);
+                if same_kind {
+                    if let Some((_, buf)) = pending.as_mut() {
+                        buf.push_str(text);
+                    }
+                } else {
+                    flush_pending(&mut pending, &mut rows);
+                    pending = Some((role.to_string(), text.to_string()));
+                }
+            }
+            "tool_call" | "tool_call_update" => {
+                let Some(tool_id) = u.get("toolCallId").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Some(existing) = tools.iter_mut().find(|(id, _)| id == tool_id) {
+                    merge_tool_update(&mut existing.1, u);
+                    continue;
+                }
+                // A new tool call closes the text block that led to it, so the
+                // transcript keeps the agent's real ordering on reload.
+                flush_pending(&mut pending, &mut rows);
+                let mut merged = serde_json::json!({});
+                merge_tool_update(&mut merged, u);
+                tools.push((tool_id.to_string(), merged));
+                rows.push(("tool".to_string(), tool_id.to_string(), None));
+            }
+            _ => {}
+        }
+    }
+    flush_pending(&mut pending, &mut rows);
+
+    // Attach the final merged payload to the placeholder row it belongs to.
+    for (tool_id, merged) in tools {
+        if let Some(row) = rows.iter_mut().find(|r| r.0 == "tool" && r.1 == tool_id) {
+            row.2 = Some(merged.to_string());
+        }
+    }
+    rows
+}
+
 struct ManagedAcpSession {
     session_id: String,
     workspace_id: String,
@@ -722,6 +812,10 @@ struct ManagedAcpSession {
     last_stop_reason: Mutex<Option<String>>,
     alive: Arc<AtomicBool>,
     store: Arc<crate::store::WorkflowStore>,
+    /// Full ACP config map for this session (model, reasoning effort, ...).
+    config_map: Mutex<serde_json::Map<String, serde_json::Value>>,
+    /// Index into `all_updates` where the current turn started.
+    turn_start: Mutex<usize>,
 }
 
 impl ManagedAcpSession {
@@ -759,17 +853,23 @@ impl ManagedAcpSession {
                 .to_string(),
             );
         }
-        let updates = self.all_updates.lock().unwrap().clone();
-        for u in updates {
-            let _ = tx.send(
-                serde_json::json!({
-                    "type": "update",
-                    "update": u,
-                })
-                .to_string(),
-            );
-        }
         let st = self.status.lock().unwrap().clone();
+        // Replaying every historical update is what turned a reopened thread
+        // into a socket storm. Idle threads already live in SQLite, so only a
+        // turn that is still running needs its partial progress replayed.
+        let has_stored_history = !self.store.get_chat_messages(&self.session_id).is_empty();
+        if st == "running" || !has_stored_history {
+            let updates = self.all_updates.lock().unwrap().clone();
+            for u in updates {
+                let _ = tx.send(
+                    serde_json::json!({
+                        "type": "update",
+                        "update": u,
+                    })
+                    .to_string(),
+                );
+            }
+        }
         if st == "running" {
             let _ = tx.send(serde_json::json!({ "type": "status", "status": "running" }).to_string());
         } else {
@@ -790,6 +890,17 @@ impl ManagedAcpSession {
     }
 
     async fn run_prompt(self: &Arc<Self>, blocks: Vec<serde_json::Value>) {
+        {
+            let len = self.all_updates.lock().unwrap().len();
+            *self.turn_start.lock().unwrap() = len;
+            // Bound memory: a long-lived session must not grow without limit.
+            if len > 8000 {
+                let mut all = self.all_updates.lock().unwrap();
+                let drop = all.len().saturating_sub(4000);
+                all.drain(0..drop);
+                *self.turn_start.lock().unwrap() = 0;
+            }
+        }
         *self.status.lock().unwrap() = "running".to_string();
         self.store.update_conversation_status(&self.session_id, "running");
         self.broadcast(&serde_json::json!({ "type": "status", "status": "running" }));
@@ -812,16 +923,68 @@ impl ManagedAcpSession {
                     .to_string();
                 *self.last_stop_reason.lock().unwrap() = Some(sr.clone());
                 *self.status.lock().unwrap() = "idle".to_string();
+                self.flush_turn();
                 self.store.update_conversation_status(&self.session_id, "idle");
                 self.broadcast(&serde_json::json!({ "type": "done", "stopReason": sr }));
             }
             Err(err) => {
                 *self.status.lock().unwrap() = "idle".to_string();
+                self.flush_turn();
                 self.store.update_conversation_status(&self.session_id, "idle");
                 self.broadcast(&serde_json::json!({ "type": "error", "message": err }));
             }
         }
         self.broadcast(&serde_json::json!({ "type": "status", "status": "idle" }));
+    }
+
+    /// Record one config selection and mirror the whole map into SQLite, so a
+    /// reopened thread comes back with the same model and thinking level.
+    fn remember_config(&self, config_id: &str, value: &serde_json::Value) {
+        let (model, thinking, config_json) = {
+            let mut map = self.config_map.lock().unwrap();
+            map.insert(config_id.to_string(), value.clone());
+            let model = map
+                .get("model")
+                .or_else(|| map.get("model_id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let thinking = map
+                .get("reasoning_effort")
+                .or_else(|| map.get("thinking"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            (model, thinking, serde_json::Value::Object(map.clone()).to_string())
+        };
+        self.store.update_conversation_config(
+            &self.session_id,
+            model.as_deref(),
+            thinking.as_deref(),
+            Some(&config_json),
+            None,
+            None,
+        );
+    }
+
+    /// Write the turn that just finished into SQLite as whole messages.
+    ///
+    /// Streaming chunks are merged per kind, tool calls keep their final
+    /// merged update as metadata, so a reload renders the same transcript
+    /// without replaying thousands of WebSocket frames.
+    fn flush_turn(&self) {
+        let start = *self.turn_start.lock().unwrap();
+        let updates: Vec<serde_json::Value> = {
+            let all = self.all_updates.lock().unwrap();
+            if start >= all.len() {
+                return;
+            }
+            all[start..].to_vec()
+        };
+
+        for (index, (kind, text, meta)) in turn_rows(&updates).iter().enumerate() {
+            let id = format!("m{}-{}-{}", start, index, kind);
+            self.store
+                .add_chat_message(&id, &self.session_id, kind, text, meta.as_deref());
+        }
     }
 
     async fn kill_process(&self) {
@@ -1062,8 +1225,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 let alive_flag = Arc::new(AtomicBool::new(true));
                 let alive_clone = alive_flag.clone();
                 let active_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume_sid.clone()));
-                let active_sid_clone = active_sid.clone();
-                let store_clone = state.store.clone();
 
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(c_stdout).lines();
@@ -1135,25 +1296,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
                             if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
                                 updates_clone.lock().unwrap().push(update.clone());
-                                // Persist agent messages and tool calls to store
-                                let current_s = active_sid_clone.lock().unwrap().clone();
-                                if let Some(ref s_id) = current_s {
-                                    let s_update = update.get("sessionUpdate").and_then(|s| s.as_str()).unwrap_or("");
-                                    if s_update == "agent_message_chunk" || s_update == "agent_thought_chunk" {
-                                        if let Some(txt) = update.get("content").and_then(|c| c.get("text")).and_then(|t| t.as_str()) {
-                                            if !txt.is_empty() {
-                                                let role = if s_update == "agent_thought_chunk" { "thought" } else { "agent" };
-                                                let mid = format!("{}-{}", role, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
-                                                store_clone.add_chat_message(&mid, s_id, role, txt, None);
-                                            }
-                                        }
-                                    } else if s_update == "tool_call" || s_update == "tool_call_update" {
-                                        let tool_id = update.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("tool");
-                                        let mid = format!("tool-{}", tool_id);
-                                        let meta = serde_json::to_string(&update).unwrap_or_default();
-                                        store_clone.add_chat_message(&mid, s_id, "tool", "", Some(&meta));
-                                    }
-                                }
                                 let out_msg = serde_json::json!({
                                     "type": "update",
                                     "update": update,
@@ -1234,20 +1376,32 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         let config_options = normalize_config_options(res.get("configOptions"));
                         let models = normalize_models(res.get("models"));
 
-                        let initial_cfg = msg.get("config").cloned();
-                        let initial_model = initial_cfg.as_ref().and_then(|c| c.get("model").or_else(|| c.get("model_id"))).and_then(|v| v.as_str());
-                        let initial_thinking = initial_cfg.as_ref().and_then(|c| c.get("reasoning_effort").or_else(|| c.get("thinking"))).and_then(|v| v.as_str());
+                        let initial_cfg: Option<serde_json::Map<String, serde_json::Value>> =
+                            msg.get("config").and_then(|v| v.as_object()).cloned();
+                        let initial_model = initial_cfg
+                            .as_ref()
+                            .and_then(|c| c.get("model").or_else(|| c.get("model_id")))
+                            .and_then(|v| v.as_str());
+                        let initial_thinking = initial_cfg
+                            .as_ref()
+                            .and_then(|c| c.get("reasoning_effort").or_else(|| c.get("thinking")))
+                            .and_then(|v| v.as_str());
+                        let initial_cfg_json = initial_cfg
+                            .as_ref()
+                            .map(|c| serde_json::Value::Object(c.clone()).to_string());
+                        let cfg_opts_json = serde_json::to_string(&config_options).ok();
+                        let models_json = serde_json::to_string(&models).ok();
 
                         state.store.upsert_conversation(
                             &sid,
                             &ws_id,
-                            "New conversation",
+                            "",
                             &provider,
                             initial_model,
                             initial_thinking,
-                            initial_cfg.as_ref().map(|c| c.to_string()).as_deref(),
-                            Some(&serde_json::to_string(&config_options).unwrap_or_default()),
-                            Some(&serde_json::to_string(&models).unwrap_or_default()),
+                            initial_cfg_json.as_deref(),
+                            cfg_opts_json.as_deref(),
+                            models_json.as_deref(),
                             "idle",
                         );
 
@@ -1270,6 +1424,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             }),
                             alive: alive_flag,
                             store: state.store.clone(),
+                            config_map: Mutex::new(initial_cfg.clone().unwrap_or_default()),
+                            turn_start: Mutex::new(0),
                         });
 
                         managed_sessions()
@@ -1319,6 +1475,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                                 "configOptions": next_opts,
                                             }));
                                         }
+                                        managed.remember_config(cfg_id, cfg_val);
                                     }
                                 }
                             }
@@ -1327,7 +1484,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if msg_type == "start" {
                             let text = msg.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
                             if !text.is_empty() {
-                                let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+                                let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                                 state.store.add_chat_message(&msg_id, &managed.session_id, "user", text, None);
                             }
                             let blocks = build_prompt_blocks(&msg, "prompt");
@@ -1374,7 +1531,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 if let Some(ref sess) = current_session {
                     let text = msg.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     if !text.is_empty() {
-                        let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+                        let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                         state.store.add_chat_message(&msg_id, &sess.session_id, "user", text, None);
                     }
                     let blocks = build_prompt_blocks(&msg, "text");
@@ -1453,20 +1610,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                     *sess_cfg.config_options.lock().unwrap() =
                                         config_options.clone();
                                 }
-                                let val_str = value.as_str().unwrap_or("");
-                                let (model_val, thinking_val) = match config_id.as_str() {
-                                    "model" | "model_id" => (Some(val_str), None),
-                                    "reasoning_effort" | "thinking" => (None, Some(val_str)),
-                                    _ => (None, None),
-                                };
-                                sess_cfg.store.update_conversation_config(
-                                    &sess_cfg.session_id,
-                                    model_val,
-                                    thinking_val,
-                                    None,
-                                    Some(&serde_json::to_string(&config_options).unwrap_or_default()),
-                                    None,
-                                );
+                                sess_cfg.remember_config(&config_id, &value);
                                 sess_cfg.broadcast(&serde_json::json!({
                                     "type": "config",
                                     "configOptions": config_options,
@@ -1501,11 +1645,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
     writer_task.abort();
 }
 
-#[derive(Deserialize)]
-pub struct ChatMessagesQuery {
-    conversation_id: Option<String>,
-}
-
 pub async fn get_chat_conversation(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1535,4 +1674,73 @@ pub async fn delete_chat_conversation(
 ) -> Response {
     let deleted = state.store.delete_conversation(&id);
     Json(serde_json::json!({ "deleted": deleted })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_rows;
+
+    fn chunk(kind: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sessionUpdate": kind,
+            "content": { "type": "text", "text": text }
+        })
+    }
+
+    fn tool(id: &str, call: bool, title: &str, output: Option<&str>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "sessionUpdate": if call { "tool_call" } else { "tool_call_update" },
+            "toolCallId": id,
+            "title": title,
+            "status": if call { "pending" } else { "completed" },
+        });
+        if let Some(out) = output {
+            v["rawOutput"] = serde_json::Value::String(out.to_string());
+        }
+        v
+    }
+
+    #[test]
+    fn merges_streamed_chunks_per_kind() {
+        let updates = vec![
+            chunk("user_message_chunk", "hi"),
+            chunk("agent_thought_chunk", "thinking "),
+            chunk("agent_thought_chunk", "hard"),
+            chunk("agent_message_chunk", "Hel"),
+            chunk("agent_message_chunk", "lo"),
+        ];
+        let rows = turn_rows(&updates);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, "thought");
+        assert_eq!(rows[0].1, "thinking hard");
+        assert_eq!(rows[1].0, "agent");
+        assert_eq!(rows[1].1, "Hello");
+    }
+
+    #[test]
+    fn folds_tool_updates_and_keeps_ordering() {
+        let updates = vec![
+            chunk("agent_message_chunk", "running it"),
+            tool("t1", true, "Run tests", None),
+            tool("t1", false, "Run tests", Some("ok")),
+            chunk("agent_message_chunk", "done"),
+        ];
+        let rows = turn_rows(&updates);
+        assert_eq!(rows.len(), 3, "agent text, tool, agent text");
+        assert_eq!(rows[0].0, "agent");
+        assert_eq!(rows[1].0, "tool");
+        assert_eq!(rows[1].1, "t1");
+        let meta: serde_json::Value =
+            serde_json::from_str(rows[1].2.as_deref().expect("tool metadata")).unwrap();
+        assert_eq!(meta["status"], "completed");
+        assert_eq!(meta["rawOutput"], "ok");
+        assert_eq!(rows[2].0, "agent");
+        assert_eq!(rows[2].1, "done");
+    }
+
+    #[test]
+    fn ignores_other_update_kinds() {
+        let updates = vec![serde_json::json!({ "sessionUpdate": "available_commands_update" })];
+        assert!(turn_rows(&updates).is_empty());
+    }
 }
