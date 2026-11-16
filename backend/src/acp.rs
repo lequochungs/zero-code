@@ -28,7 +28,11 @@ use tokio::{
 
 use crate::{AppState, cua::resolve_cua_mcp_server};
 
-const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp@2.5.0";
+const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
+/// Pinned adapter release. The shim's behaviour moves between versions (codeg
+/// carries thousands of lines of version-specific notes), so an unpinned
+/// upgrade must not silently change how our threads behave.
+const CODEX_ACP_VERSION: &str = "2.5.0";
 const CATALOG_TTL: Duration = Duration::from_secs(300);
 
 static CATALOG_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -86,11 +90,18 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
             }
             (
                 "npx".to_string(),
-                vec!["-y".to_string(), CODEX_ACP_PACKAGE.to_string()],
+                vec!["-y".to_string(), codex_acp_package_spec()],
                 env_map,
             )
         }
     }
+}
+
+/// `@agentclientprotocol/codex-acp@<pinned>`, overridable for a deliberate bump.
+fn codex_acp_package_spec() -> String {
+    let version =
+        env::var("CODEX_ACP_VERSION").unwrap_or_else(|_| CODEX_ACP_VERSION.to_string());
+    format!("{CODEX_ACP_PACKAGE}@{version}")
 }
 
 /// `npx -y pkg@version` still asks the registry before running, which costs
@@ -106,18 +117,27 @@ fn local_codex_acp() -> Option<(String, Vec<String>)> {
         }
     }
 
+    // Only reuse an unpacked copy that is the pinned release; a different one
+    // would quietly change adapter behaviour, so let npx fetch the pinned one.
+    let wanted = env::var("CODEX_ACP_VERSION").unwrap_or_else(|_| CODEX_ACP_VERSION.to_string());
     let root = Path::new(&env::var("HOME").ok()?).join(".npm/_npx");
-    let mut newest: Option<(std::time::SystemTime, String)> = None;
     for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let candidate = entry.path().join("node_modules/.bin/codex-acp");
-        let Ok(modified) = std::fs::metadata(&candidate).and_then(|m| m.modified()) else {
+        let dir = entry.path().join("node_modules/@agentclientprotocol/codex-acp");
+        let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
-        if newest.as_ref().is_none_or(|(at, _)| modified > *at) {
-            newest = Some((modified, candidate.to_string_lossy().to_string()));
+        let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if manifest.get("version").and_then(|v| v.as_str()) != Some(wanted.as_str()) {
+            continue;
+        }
+        let bin = entry.path().join("node_modules/.bin/codex-acp");
+        if bin.exists() {
+            return Some((bin.to_string_lossy().to_string(), Vec::new()));
         }
     }
-    newest.map(|(_, path)| (path, Vec::new()))
+    None
 }
 
 fn flatten_choices(raw: &serde_json::Value) -> Vec<serde_json::Value> {
@@ -772,6 +792,42 @@ struct ManagedAcpSession {
     turn_start: Mutex<usize>,
     /// When the last client detached; `None` while a client is attached.
     idle_since: Mutex<Option<std::time::Instant>>,
+    /// Last time this connection heard from its client (any frame, incl. ping).
+    last_seen: Mutex<std::time::Instant>,
+    /// True once the client has sent a keepalive, so older clients that never
+    /// ping are not mistaken for half-open sockets.
+    saw_ping: AtomicBool,
+    /// Permission requests the agent is waiting on, keyed by our own request id.
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+}
+
+/// A `session/request_permission` the agent is blocked on. The browser answers
+/// it with `{"type":"permission"}`, or it expires and is cancelled.
+struct PendingPermission {
+    rpc_id: u64,
+    reply: mpsc::UnboundedSender<String>,
+}
+
+/// ACP's "no decision" answer: the tool call is refused, the turn continues.
+fn cancelled_permission_reply(rpc_id: u64) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": { "outcome": { "outcome": "cancelled" } }
+    })
+    .to_string()
+}
+
+/// The answer the browser picked for one option.
+fn selected_permission_reply(rpc_id: u64, option_id: &str) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "outcome": { "outcome": "selected", "optionId": option_id }
+        }
+    })
+    .to_string()
 }
 
 impl ManagedAcpSession {
@@ -1037,7 +1093,20 @@ fn managed_sessions() -> &'static Mutex<HashMap<String, Arc<ManagedAcpSession>>>
 /// How long a thread may sit with nobody attached before its agent is killed.
 /// Every refresh used to leak a `codex-acp` process until the host ran out of
 /// memory (and swap), which then made new sessions crawl or hang.
-const IDLE_GRACE: Duration = Duration::from_secs(10 * 60);
+const IDLE_GRACE: Duration = Duration::from_secs(3 * 60);
+
+/// A client that sends keepalives but has gone quiet for this long is holding
+/// a half-open socket (laptop asleep, network gone); the agent is nobody's
+/// any more even though the socket looks attached.
+const KEEPALIVE_SILENCE: Duration = Duration::from_secs(90);
+
+fn keepalive_silence() -> Duration {
+    std::env::var("ZC_KEEPALIVE_SILENCE_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(KEEPALIVE_SILENCE)
+}
 
 /// The grace period, overridable for tests and for hosts that want a tighter
 /// budget. A turn still in flight gets three times as long to finish.
@@ -1057,6 +1126,17 @@ pub fn reap_idle_sessions() {
     {
         let sessions = managed_sessions().lock().unwrap();
         for (sid, sess) in sessions.iter() {
+            // Drop a connection whose client stopped answering, so the grace
+            // period below can reap it instead of waiting for a TCP timeout.
+            if sess.saw_ping.load(Ordering::SeqCst)
+                && now.duration_since(*sess.last_seen.lock().unwrap()) >= keepalive_silence()
+            {
+                let mut subs = sess.subscribers.lock().unwrap();
+                if !subs.is_empty() {
+                    subs.clear();
+                    *sess.idle_since.lock().unwrap() = Some(now);
+                }
+            }
             if !sess.subscribers.lock().unwrap().is_empty() {
                 continue;
             }
@@ -1111,6 +1191,12 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
         };
 
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(ref sess) = current_session {
+            *sess.last_seen.lock().unwrap() = std::time::Instant::now();
+            if msg_type == "ping" {
+                sess.saw_ping.store(true, Ordering::SeqCst);
+            }
+        }
         match msg_type {
             "list" => {
                 let ws_id = msg
@@ -1305,6 +1391,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 let subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>> =
                     Arc::new(Mutex::new(vec![(conn_id, tx.clone())]));
                 let subs_clone = subscribers.clone();
+                let pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
+                let perms_clone = pending_permissions.clone();
                 let all_updates: Arc<Mutex<Vec<serde_json::Value>>> =
                     Arc::new(Mutex::new(Vec::new()));
                 let updates_clone = all_updates.clone();
@@ -1347,25 +1436,56 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             } else if val.get("method").and_then(|m| m.as_str())
                                 == Some("session/request_permission")
                             {
-                                let first_opt = val
-                                    .get("params")
-                                    .and_then(|p| p.get("options"))
-                                    .and_then(|o| o.as_array())
-                                    .and_then(|a| a.first())
-                                    .and_then(|o| o.get("optionId"))
+                                // Approval belongs to the person, not to us:
+                                // forward the request and wait for an answer.
+                                let params = val.get("params").cloned().unwrap_or_default();
+                                let request_id = format!("perm-{id}");
+                                let tool_call = params.get("toolCall");
+                                let title = tool_call
+                                    .and_then(|t| t.get("title"))
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("allow");
-                                let reply = serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "result": {
-                                        "outcome": {
-                                            "outcome": "selected",
-                                            "optionId": first_opt,
-                                        }
+                                    .unwrap_or("The agent asks for permission")
+                                    .to_string();
+                                let tool_call_id = tool_call
+                                    .and_then(|t| t.get("toolCallId"))
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                let options = params
+                                    .get("options")
+                                    .and_then(|o| o.as_array())
+                                    .cloned()
+                                    .unwrap_or_default();
+                                perms_clone.lock().unwrap().insert(
+                                    request_id.clone(),
+                                    PendingPermission {
+                                        rpc_id: id,
+                                        reply: in_tx_perm.clone(),
+                                    },
+                                );
+                                let payload = serde_json::json!({
+                                    "type": "permission_request",
+                                    "requestId": request_id,
+                                    "title": title,
+                                    "toolCallId": tool_call_id,
+                                    "options": options,
+                                })
+                                .to_string();
+                                {
+                                    let mut subs = subs_clone.lock().unwrap();
+                                    subs.retain(|(_, s_tx)| s_tx.send(payload.clone()).is_ok());
+                                }
+                                let perms = perms_clone.clone();
+                                let rid = request_id.clone();
+                                tokio::spawn(async move {
+                                    // Nobody answered: cancel rather than block
+                                    // the agent's turn forever.
+                                    tokio::time::sleep(Duration::from_secs(600)).await;
+                                    if let Some(pending) = perms.lock().unwrap().remove(&rid) {
+                                        let _ = pending
+                                            .reply
+                                            .send(cancelled_permission_reply(pending.rpc_id));
                                     }
                                 });
-                                let _ = in_tx_perm.send(reply.to_string());
                                 continue;
                             }
                         }
@@ -1559,6 +1679,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             config_map: Mutex::new(initial_cfg.clone().unwrap_or_default()),
                             turn_start: Mutex::new(0),
                             idle_since: Mutex::new(None),
+                            last_seen: Mutex::new(std::time::Instant::now()),
+                            saw_ping: AtomicBool::new(false),
+                            pending_permissions,
                         });
 
                         managed_sessions()
@@ -1729,6 +1852,31 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
             }
+            "permission" => {
+                // The browser answered a `permission_request`. Until now the
+                // agent is blocked, so an unknown id means it already expired.
+                if let Some(ref sess) = current_session {
+                    let request_id = msg
+                        .get("requestId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let option_id = msg.get("optionId").and_then(|v| v.as_str());
+                    let pending = sess
+                        .pending_permissions
+                        .lock()
+                        .unwrap()
+                        .remove(request_id);
+                    if let Some(pending) = pending {
+                        let reply = match option_id {
+                            Some(option) => selected_permission_reply(pending.rpc_id, option),
+                            None => cancelled_permission_reply(pending.rpc_id),
+                        };
+                        let _ = pending.reply.send(reply);
+                    }
+                }
+            }
+            // Keepalive: `last_seen` was already bumped above.
+            "ping" => {}
             "cancel" => {
                 if let Some(ref sess) = current_session {
                     sess.handle.notify(

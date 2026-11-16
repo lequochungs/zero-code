@@ -784,6 +784,8 @@ interface ChatStore {
   loadHistory: (key: string) => void;
   /** Reopen a stored conversation; the agent replays its transcript. */
   resume: (key: string, sessionId: string, provider?: AgentProviderId) => void;
+  /** Drop the current socket and attach again, e.g. after a half-open one. */
+  reconnect: (key: string) => void;
   start: (
     key: string,
     prompt: string,
@@ -821,6 +823,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
   const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const reconnectAttempts = new Map<string, number>();
   const openedOnce = new Set<string>();
+  /** Keepalive beats, so the server can tell a live tab from a half-open one. */
+  const keepaliveTimers = new Map<string, ReturnType<typeof setInterval>>();
   /** Sockets we closed ourselves must not trigger the reconnect loop. */
   const intentionalCloses = new WeakSet<WebSocket>();
 
@@ -933,6 +937,12 @@ export const useChatStore = create<ChatStore>((set, get) => {
     reconnectTimers.set(key, timer);
   };
 
+  const stopKeepalive = (key: string) => {
+    const timer = keepaliveTimers.get(key);
+    if (timer) clearInterval(timer);
+    keepaliveTimers.delete(key);
+  };
+
   const connect = (key: string) => {
     if (sockets.has(key)) return;
     const socket = new WebSocket(socketUrl());
@@ -945,6 +955,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
       openedOnce.add(key);
       reconnectAttempts.delete(key);
       update(key, (session) => ({ ...session, connected: true }));
+      stopKeepalive(key);
+      keepaliveTimers.set(
+        key,
+        setInterval(() => {
+          const live = sockets.get(key);
+          if (live !== socket || live.readyState !== WebSocket.OPEN) return;
+          live.send(JSON.stringify({ type: "ping" }));
+        }, 25_000),
+      );
       // A reconnect must re-attach to the thread, otherwise the server has no
       // session for the prompt we are about to send and the UI waits forever.
       // It has to go out before the queue, or a prompt typed while offline
@@ -969,6 +988,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       // Ignore the close of a socket that reset() already replaced.
       if (sockets.get(key) !== socket) return;
       sockets.delete(key);
+      stopKeepalive(key);
       const onPurpose = intentionalCloses.has(socket);
       update(key, (session) => ({
         ...session,
@@ -1108,6 +1128,23 @@ export const useChatStore = create<ChatStore>((set, get) => {
       );
     },
 
+    reconnect: (key) => {
+      const timer = reconnectTimers.get(key);
+      if (timer) clearTimeout(timer);
+      reconnectTimers.delete(key);
+      reconnectAttempts.delete(key);
+      const socket = sockets.get(key);
+      if (socket) {
+        // Close it ourselves, so its close handler does not queue a second,
+        // delayed reconnect on top of this immediate one.
+        intentionalCloses.add(socket);
+        socket.close();
+        sockets.delete(key);
+      }
+      stopKeepalive(key);
+      if (get().sessions[key]) connect(key);
+    },
+
     ensure: (key, workspaceId, restore = true) => {
       const existing = get().sessions[key];
       if (existing) {
@@ -1199,6 +1236,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         socket?.close();
         sockets.delete(k);
         pending.delete(k);
+        stopKeepalive(k);
         openedOnce.delete(k);
         const timer = reconnectTimers.get(k);
         if (timer) clearTimeout(timer);
@@ -1499,6 +1537,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       sockets.delete(key);
       pending.delete(key);
       openedOnce.delete(key);
+      stopKeepalive(key);
       reconnectAttempts.delete(key);
       const reconnectTimer = reconnectTimers.get(key);
       if (reconnectTimer) clearTimeout(reconnectTimer);

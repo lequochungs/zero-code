@@ -12,6 +12,7 @@ import {
   GitCompare,
   MessageSquarePlus,
   PanelRight,
+  RefreshCw,
   ShieldAlert,
 } from "lucide-react";
 import type { WorkspaceSummary } from "#/api/workspaces";
@@ -281,6 +282,17 @@ export function AgentChatPanel({
             </span>
           ) : null}
           <StatusPill running={running} waiting={permissions.length} />
+          {session && !session.connected ? (
+            <button
+              type="button"
+              onClick={() => actions.reconnect(activeKey)}
+              title="The socket to the agent dropped. Click to attach again."
+              className="flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+            >
+              <RefreshCw className="size-3" aria-hidden />
+              Reconnect
+            </button>
+          ) : null}
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
