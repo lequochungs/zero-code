@@ -1,4 +1,5 @@
 mod acp;
+mod acp_sdk;
 mod auth;
 mod cua;
 mod executor;
@@ -291,6 +292,35 @@ async fn main() {
             acp::reap_idle_sessions();
         }
     });
+    // A restart used to orphan every adapter that was mid-turn: nothing ran
+    // our cleanup, so the codex-acp children outlived the server. Stop them
+    // before leaving, then exit.
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        acp::shutdown_all_sessions().await;
+        std::process::exit(0);
+    });
     println!("[zero-code-rust] listening on http://{addr}");
     axum::serve(listener, app).await.expect("server error");
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        let Ok(mut int) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

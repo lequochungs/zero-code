@@ -26,7 +26,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-use crate::{AppState, cua::resolve_cua_mcp_server};
+use crate::{AppState, acp_sdk, cua::resolve_cua_mcp_server};
 
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 /// Pinned adapter release. The shim's behaviour moves between versions (codeg
@@ -611,7 +611,6 @@ pub async fn ws_agent_handler(
 
 #[derive(Clone)]
 struct LiveAcpHandle {
-    session_id: String,
     stdin_tx: mpsc::UnboundedSender<String>,
     pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>,
     next_id: Arc<AtomicU64>,
@@ -809,8 +808,8 @@ struct ManagedAcpSession {
     workspace_id: String,
     provider: String,
     pid: Option<u32>,
-    handle: LiveAcpHandle,
-    child: tokio::sync::Mutex<Option<Child>>,
+    handle: AcpHandle,
+    process: tokio::sync::Mutex<Option<ProcessHandle>>,
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
     all_updates: Arc<Mutex<Vec<serde_json::Value>>>,
     config_options: Mutex<Vec<serde_json::Value>>,
@@ -836,9 +835,51 @@ struct ManagedAcpSession {
 
 /// A `session/request_permission` the agent is blocked on. The browser answers
 /// it with `{"type":"permission"}`, or it expires and is cancelled.
-struct PendingPermission {
-    rpc_id: u64,
-    reply: mpsc::UnboundedSender<String>,
+///
+/// The answer travels back through the transport that asked the question: a
+/// stdin line for the legacy connection, the parked responder for the SDK.
+enum PendingPermission {
+    Legacy {
+        rpc_id: u64,
+        reply: mpsc::UnboundedSender<String>,
+    },
+    Sdk {
+        responder: agent_client_protocol::v1::Responder<serde_json::Value>,
+    },
+}
+
+impl PendingPermission {
+    fn select(self, option_id: &str) {
+        match self {
+            PendingPermission::Legacy { rpc_id, reply } => {
+                let _ = reply.send(selected_permission_reply(rpc_id, option_id));
+            }
+            PendingPermission::Sdk { responder } => {
+                let _ = responder.respond(permission_outcome(Some(option_id)));
+            }
+        }
+    }
+
+    fn cancel(self) {
+        match self {
+            PendingPermission::Legacy { rpc_id, reply } => {
+                let _ = reply.send(cancelled_permission_reply(rpc_id));
+            }
+            PendingPermission::Sdk { responder } => {
+                let _ = responder.respond(permission_outcome(None));
+            }
+        }
+    }
+}
+
+/// The `RequestPermissionResponse` both transports end up sending.
+fn permission_outcome(option_id: Option<&str>) -> serde_json::Value {
+    match option_id {
+        Some(option) => serde_json::json!({
+            "outcome": { "outcome": "selected", "optionId": option }
+        }),
+        None => serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
+    }
 }
 
 /// ACP's "no decision" answer: the tool call is refused, the turn continues.
@@ -861,6 +902,355 @@ fn selected_permission_reply(rpc_id: u64, option_id: &str) -> String {
         }
     })
     .to_string()
+}
+
+/// The transport used for agent processes.
+///
+/// `sdk` runs the connection through the community `agent-client-protocol`
+/// crate. `legacy` keeps the hand-rolled JSON-RPC framing for one release so a
+/// host can fall back without rebuilding.
+fn acp_backend() -> String {
+    env::var("WORKFLOW_ACP_BACKEND").unwrap_or_else(|_| "sdk".to_string())
+}
+
+/// One session's shared state. Every transport writes here, so `start`,
+/// `message`, `config` and the permission replies all read one place.
+#[derive(Clone)]
+struct SessionHub {
+    subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
+    all_updates: Arc<Mutex<Vec<serde_json::Value>>>,
+    replayed: Arc<Mutex<Vec<serde_json::Value>>>,
+    replaying: Arc<AtomicBool>,
+    alive: Arc<AtomicBool>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+}
+
+impl SessionHub {
+    fn new(conn_id: u64, tx: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            subscribers: Arc::new(Mutex::new(vec![(conn_id, tx)])),
+            all_updates: Arc::new(Mutex::new(Vec::new())),
+            replayed: Arc::new(Mutex::new(Vec::new())),
+            replaying: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(true)),
+            pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn broadcast(&self, payload: &serde_json::Value) {
+        let text = payload.to_string();
+        let mut subs = self.subscribers.lock().unwrap();
+        subs.retain(|(_, tx)| tx.send(text.clone()).is_ok());
+    }
+}
+
+/// A session's handle to its agent, independent of the transport.
+#[derive(Clone)]
+struct AcpHandle {
+    inner: AcpHandleInner,
+}
+
+#[derive(Clone)]
+enum AcpHandleInner {
+    Legacy(LiveAcpHandle),
+    Sdk(acp_sdk::SdkClient),
+}
+
+impl AcpHandle {
+    async fn call(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match &self.inner {
+            AcpHandleInner::Legacy(handle) => handle.call(method, params).await,
+            AcpHandleInner::Sdk(client) => client.call(method, params).await,
+        }
+    }
+
+    async fn call_within(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        limit: Duration,
+    ) -> Result<serde_json::Value, String> {
+        match &self.inner {
+            AcpHandleInner::Legacy(handle) => handle.call_within(method, params, limit).await,
+            AcpHandleInner::Sdk(client) => client.call_within(method, params, limit).await,
+        }
+    }
+
+    fn notify(&self, method: &str, params: serde_json::Value) {
+        match &self.inner {
+            AcpHandleInner::Legacy(handle) => handle.notify(method, params),
+            AcpHandleInner::Sdk(client) => client.notify(method, params),
+        }
+    }
+}
+
+/// The child process behind a session, and how to stop it.
+enum ProcessHandle {
+    Child(Child),
+    Sdk(acp_sdk::SdkClient),
+}
+
+async fn stop_process(process: ProcessHandle) {
+    match process {
+        ProcessHandle::Child(mut child) => kill_acp_child(&mut child).await,
+        ProcessHandle::Sdk(client) => client.shutdown().await,
+    }
+}
+
+/// Forward one `session/request_permission` to the browser and remember how to
+/// answer it until the browser replies (or the request expires).
+fn announce_permission(
+    hub: &SessionHub,
+    request_id: String,
+    params: &serde_json::Value,
+    answer: PendingPermission,
+) {
+    let tool_call = params.get("toolCall");
+    let title = tool_call
+        .and_then(|t| t.get("title"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("The agent asks for permission")
+        .to_string();
+    let tool_call_id = tool_call
+        .and_then(|t| t.get("toolCallId"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let options = params
+        .get("options")
+        .and_then(|o| o.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    hub.pending_permissions
+        .lock()
+        .unwrap()
+        .insert(request_id.clone(), answer);
+    hub.broadcast(&serde_json::json!({
+        "type": "permission_request",
+        "requestId": request_id,
+        "title": title,
+        "toolCallId": tool_call_id,
+        "options": options,
+    }));
+
+    let pending = hub.pending_permissions.clone();
+    tokio::spawn(async move {
+        // Nobody answered: cancel rather than block the agent's turn forever.
+        tokio::time::sleep(Duration::from_secs(600)).await;
+        if let Some(entry) = pending.lock().unwrap().remove(&request_id) {
+            entry.cancel();
+        }
+    });
+}
+
+/// Start the adapter over our own JSON-RPC framing (the pre-SDK transport).
+fn spawn_legacy_agent(
+    cmd_name: &str,
+    args: &[String],
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+    hub: &SessionHub,
+) -> Result<(AcpHandle, ProcessHandle, Option<u32>), String> {
+    let mut child = spawn_acp_command(cmd_name, args, cwd, extra_env, true)
+        .map_err(|_| format!("Failed to spawn {cmd_name}"))?;
+    let pid = child.id();
+    let mut c_stdin = child.stdin.take().unwrap();
+    let c_stdout = child.stdout.take().unwrap();
+
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(line) = in_rx.recv().await {
+            if c_stdin
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let pending_clone = pending_rpcs.clone();
+    let in_tx_perm = in_tx.clone();
+    let events = hub.clone();
+
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(c_stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+                if val.get("method").is_none() {
+                    if let Some(waiter) = pending_clone.lock().unwrap().remove(&id) {
+                        if let Some(err) = val.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("ACP error")
+                                .to_string();
+                            let _ = waiter.send(Err(msg));
+                        } else {
+                            let _ = waiter.send(Ok(val
+                                .get("result")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null)));
+                        }
+                    }
+                    continue;
+                } else if val.get("method").and_then(|m| m.as_str())
+                    == Some("session/request_permission")
+                {
+                    // Approval belongs to the person, not to us: forward the
+                    // request and wait for an answer.
+                    let params = val.get("params").cloned().unwrap_or_default();
+                    announce_permission(
+                        &events,
+                        format!("perm-{id}"),
+                        &params,
+                        PendingPermission::Legacy {
+                            rpc_id: id,
+                            reply: in_tx_perm.clone(),
+                        },
+                    );
+                    continue;
+                }
+            }
+            // Any other agent-initiated request must get a reply, or the
+            // adapter blocks forever waiting on it.
+            if let (Some(id), Some(method)) =
+                (val.get("id"), val.get("method").and_then(|m| m.as_str()))
+            {
+                if method != "session/request_permission" {
+                    let reply = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method not supported by client: {method}"),
+                        }
+                    });
+                    let _ = in_tx_perm.send(reply.to_string());
+                    continue;
+                }
+            }
+            if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
+                if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
+                    if events.replaying.load(Ordering::SeqCst) {
+                        // Replay of a loaded thread: keep it as a fallback only,
+                        // never stream it live.
+                        let mut buf = events.replayed.lock().unwrap();
+                        if buf.len() < 8000 {
+                            buf.push(update.clone());
+                        }
+                        continue;
+                    }
+                    events.all_updates.lock().unwrap().push(update.clone());
+                    events.broadcast(&serde_json::json!({
+                        "type": "update",
+                        "update": update,
+                    }));
+                }
+            }
+        }
+        events.alive.store(false, Ordering::SeqCst);
+        // Fail in-flight RPCs so callers never hang on a dead adapter.
+        for (_, waiter) in pending_clone.lock().unwrap().drain() {
+            let _ = waiter.send(Err("ACP agent process exited".to_string()));
+        }
+        events.broadcast(&serde_json::json!({
+            "type": "error",
+            "message": "ACP agent process exited",
+        }));
+    });
+
+    let handle = AcpHandle {
+        inner: AcpHandleInner::Legacy(LiveAcpHandle {
+            stdin_tx: in_tx,
+            pending_rpcs,
+            next_id: Arc::new(AtomicU64::new(1)),
+        }),
+    };
+    Ok((handle, ProcessHandle::Child(child), pid))
+}
+
+/// Start the adapter through the SDK connection.
+async fn spawn_sdk_agent(
+    cmd_name: &str,
+    args: &[String],
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+    hub: &SessionHub,
+) -> Result<(AcpHandle, ProcessHandle, Option<u32>), String> {
+    let updates = hub.clone();
+    let permissions = hub.clone();
+    let exit = hub.clone();
+
+    let client = acp_sdk::spawn(
+        cmd_name,
+        args,
+        cwd,
+        extra_env,
+        acp_sdk::Hooks {
+            on_notification: move |method: String, params: serde_json::Value| {
+                if method != "session/update" {
+                    return;
+                }
+                let Some(update) = params.get("update") else {
+                    return;
+                };
+                if updates.replaying.load(Ordering::SeqCst) {
+                    // Replay of a loaded thread: keep it as a fallback only,
+                    // never stream it live.
+                    let mut buf = updates.replayed.lock().unwrap();
+                    if buf.len() < 8000 {
+                        buf.push(update.clone());
+                    }
+                    return;
+                }
+                updates.all_updates.lock().unwrap().push(update.clone());
+                updates.broadcast(&serde_json::json!({
+                    "type": "update",
+                    "update": update,
+                }));
+            },
+            on_permission: move |params: serde_json::Value,
+                                 responder: agent_client_protocol::v1::Responder<
+                serde_json::Value,
+            >| {
+                let request_id =
+                    format!("perm-sdk-{}", NEXT_PERMISSION_ID.fetch_add(1, Ordering::SeqCst));
+                announce_permission(
+                    &permissions,
+                    request_id,
+                    &params,
+                    PendingPermission::Sdk { responder },
+                );
+            },
+            on_exit: move |message: String| {
+                exit.alive.store(false, Ordering::SeqCst);
+                // Dropping the responders closes every question the browser
+                // can no longer answer.
+                exit.pending_permissions.lock().unwrap().clear();
+                exit.broadcast(&serde_json::json!({ "type": "error", "message": message }));
+            },
+        },
+    )
+    .await?;
+
+    Ok((
+        AcpHandle {
+            inner: AcpHandleInner::Sdk(client.clone()),
+        },
+        ProcessHandle::Sdk(client),
+        None,
+    ))
 }
 
 impl ManagedAcpSession {
@@ -1110,14 +1500,15 @@ impl ManagedAcpSession {
 
     async fn kill_process(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        if let Some(mut c) = self.child.lock().await.take() {
-            kill_acp_child(&mut c).await;
+        if let Some(process) = self.process.lock().await.take() {
+            stop_process(process).await;
         }
     }
 }
 
 static MANAGED_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<ManagedAcpSession>>>> = OnceLock::new();
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PERMISSION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn managed_sessions() -> &'static Mutex<HashMap<String, Arc<ManagedAcpSession>>> {
     MANAGED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1149,6 +1540,20 @@ fn idle_grace() -> Duration {
         .and_then(|raw| raw.parse::<u64>().ok())
         .map(Duration::from_secs)
         .unwrap_or(IDLE_GRACE)
+}
+
+/// Stop every agent process the server still owns.
+///
+/// A `systemctl restart` briefly runs without our cleanup, which left the
+/// adapters behind; the supervisor stops them here before the process exits.
+pub async fn shutdown_all_sessions() {
+    let sessions: Vec<Arc<ManagedAcpSession>> = managed_sessions()
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, session)| session)
+        .collect();
+    futures_util::future::join_all(sessions.iter().map(|session| session.kill_process())).await;
 }
 
 /// Kill agents nobody is attached to any more, plus sessions whose process
@@ -1388,203 +1793,30 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     None => Vec::new(),
                 };
 
-                let Ok(mut child) = spawn_acp_command(&cmd_name, &args, &ws.path, &extra_env, true)
-                else {
-                    let _ = tx.send(
-                        serde_json::json!({
-                            "type": "error",
-                            "message": format!("Failed to spawn {cmd_name}")
-                        })
-                        .to_string(),
-                    );
-                    continue;
+                let hub = SessionHub::new(conn_id, tx.clone());
+                let spawned = if acp_backend() == "sdk" {
+                    spawn_sdk_agent(&cmd_name, &args, &ws.path, &extra_env, &hub).await
+                } else {
+                    spawn_legacy_agent(&cmd_name, &args, &ws.path, &extra_env, &hub)
                 };
-
-                let pid = child.id();
-                let mut c_stdin = child.stdin.take().unwrap();
-                let c_stdout = child.stdout.take().unwrap();
-
-                let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
-                tokio::spawn(async move {
-                    while let Some(line) = in_rx.recv().await {
-                        if c_stdin
-                            .write_all(format!("{line}\n").as_bytes())
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                let (handle, process, pid) = match spawned {
+                    Ok(spawned) => spawned,
+                    Err(message) => {
+                        let _ = tx.send(
+                            serde_json::json!({ "type": "error", "message": message })
+                                .to_string(),
+                        );
+                        continue;
                     }
-                });
-
-                let pending_rpcs: Arc<
-                    Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>,
-                > = Arc::new(Mutex::new(HashMap::new()));
-                let pending_clone = pending_rpcs.clone();
-                let in_tx_perm = in_tx.clone();
-
-                let subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>> =
-                    Arc::new(Mutex::new(vec![(conn_id, tx.clone())]));
-                let subs_clone = subscribers.clone();
-                let pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>> =
-                    Arc::new(Mutex::new(HashMap::new()));
-                let perms_clone = pending_permissions.clone();
-                let all_updates: Arc<Mutex<Vec<serde_json::Value>>> =
-                    Arc::new(Mutex::new(Vec::new()));
-                let updates_clone = all_updates.clone();
-                let alive_flag = Arc::new(AtomicBool::new(true));
-                let alive_clone = alive_flag.clone();
-                let active_sid: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume_sid.clone()));
-                // `session/load` replays the whole rollout as `session/update`
-                // notifications. That history already lives in SQLite, so
-                // forwarding it floods the socket and duplicates every message.
-                let replaying = Arc::new(AtomicBool::new(false));
-                let replaying_clone = replaying.clone();
-                let replayed: Arc<Mutex<Vec<serde_json::Value>>> =
-                    Arc::new(Mutex::new(Vec::new()));
-                let replayed_clone = replayed.clone();
-
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(c_stdout).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                            continue;
-                        };
-                        if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
-                            if val.get("method").is_none() {
-                                if let Some(waiter) = pending_clone.lock().unwrap().remove(&id) {
-                                    if let Some(err) = val.get("error") {
-                                        let msg = err
-                                            .get("message")
-                                            .and_then(|m| m.as_str())
-                                            .unwrap_or("ACP error")
-                                            .to_string();
-                                        let _ = waiter.send(Err(msg));
-                                    } else {
-                                        let _ = waiter.send(Ok(val
-                                            .get("result")
-                                            .cloned()
-                                            .unwrap_or(serde_json::Value::Null)));
-                                    }
-                                }
-                                continue;
-                            } else if val.get("method").and_then(|m| m.as_str())
-                                == Some("session/request_permission")
-                            {
-                                // Approval belongs to the person, not to us:
-                                // forward the request and wait for an answer.
-                                let params = val.get("params").cloned().unwrap_or_default();
-                                let request_id = format!("perm-{id}");
-                                let tool_call = params.get("toolCall");
-                                let title = tool_call
-                                    .and_then(|t| t.get("title"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("The agent asks for permission")
-                                    .to_string();
-                                let tool_call_id = tool_call
-                                    .and_then(|t| t.get("toolCallId"))
-                                    .and_then(|v| v.as_str())
-                                    .map(str::to_string);
-                                let options = params
-                                    .get("options")
-                                    .and_then(|o| o.as_array())
-                                    .cloned()
-                                    .unwrap_or_default();
-                                perms_clone.lock().unwrap().insert(
-                                    request_id.clone(),
-                                    PendingPermission {
-                                        rpc_id: id,
-                                        reply: in_tx_perm.clone(),
-                                    },
-                                );
-                                let payload = serde_json::json!({
-                                    "type": "permission_request",
-                                    "requestId": request_id,
-                                    "title": title,
-                                    "toolCallId": tool_call_id,
-                                    "options": options,
-                                })
-                                .to_string();
-                                {
-                                    let mut subs = subs_clone.lock().unwrap();
-                                    subs.retain(|(_, s_tx)| s_tx.send(payload.clone()).is_ok());
-                                }
-                                let perms = perms_clone.clone();
-                                let rid = request_id.clone();
-                                tokio::spawn(async move {
-                                    // Nobody answered: cancel rather than block
-                                    // the agent's turn forever.
-                                    tokio::time::sleep(Duration::from_secs(600)).await;
-                                    if let Some(pending) = perms.lock().unwrap().remove(&rid) {
-                                        let _ = pending
-                                            .reply
-                                            .send(cancelled_permission_reply(pending.rpc_id));
-                                    }
-                                });
-                                continue;
-                            }
-                        }
-                        // Any other agent-initiated request must get a reply, or the
-                        // adapter blocks forever waiting on it.
-                        if let (Some(id), Some(method)) =
-                            (val.get("id"), val.get("method").and_then(|m| m.as_str()))
-                        {
-                            if method != "session/request_permission" {
-                                let reply = serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": id,
-                                    "error": {
-                                        "code": -32601,
-                                        "message": format!("Method not supported by client: {method}"),
-                                    }
-                                });
-                                let _ = in_tx_perm.send(reply.to_string());
-                                continue;
-                            }
-                        }
-                        if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
-                            if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                                if replaying_clone.load(Ordering::SeqCst) {
-                                    // Replay of a loaded thread: keep it as a
-                                    // fallback only, never stream it live.
-                                    let mut buf = replayed_clone.lock().unwrap();
-                                    if buf.len() < 8000 {
-                                        buf.push(update.clone());
-                                    }
-                                    continue;
-                                }
-                                updates_clone.lock().unwrap().push(update.clone());
-                                let out_msg = serde_json::json!({
-                                    "type": "update",
-                                    "update": update,
-                                })
-                                .to_string();
-                                let mut subs = subs_clone.lock().unwrap();
-                                subs.retain(|(_, s_tx)| s_tx.send(out_msg.clone()).is_ok());
-                            }
-                        }
-                    }
-                    alive_clone.store(false, Ordering::SeqCst);
-                    // Fail in-flight RPCs so callers never hang on a dead adapter.
-                    for (_, waiter) in pending_clone.lock().unwrap().drain() {
-                        let _ = waiter.send(Err("ACP agent process exited".to_string()));
-                    }
-                    let out_msg = serde_json::json!({
-                        "type": "error",
-                        "message": "ACP agent process exited",
-                    })
-                    .to_string();
-                    let mut subs = subs_clone.lock().unwrap();
-                    subs.retain(|(_, s_tx)| s_tx.send(out_msg.clone()).is_ok());
-                });
-
-                let handle = LiveAcpHandle {
-                    session_id: String::new(),
-                    stdin_tx: in_tx,
-                    pending_rpcs,
-                    next_id: Arc::new(AtomicU64::new(1)),
                 };
-
+                let SessionHub {
+                    subscribers,
+                    all_updates,
+                    replayed,
+                    replaying,
+                    alive: alive_flag,
+                    pending_permissions,
+                } = hub;
                 if let Err(err) = handle
                     .call_within(
                         "initialize",
@@ -1597,7 +1829,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     )
                     .await
                 {
-                    kill_acp_child(&mut child).await;
+                    stop_process(process).await;
                     let _ = tx.send(
                         serde_json::json!({
                             "type": "error",
@@ -1645,9 +1877,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 .unwrap_or("session-1")
                                 .to_string()
                         });
-                        *active_sid.lock().unwrap() = Some(sid.clone());
-                        let mut handle_with_sid = handle;
-                        handle_with_sid.session_id = sid.clone();
 
                         // A thread whose first turn never finished has no rows
                         // in SQLite, so its replayed updates are all we have.
@@ -1697,8 +1926,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             workspace_id: ws_id,
                             provider: provider.clone(),
                             pid,
-                            handle: handle_with_sid,
-                            child: tokio::sync::Mutex::new(Some(child)),
+                            handle,
+                            process: tokio::sync::Mutex::new(Some(process)),
                             subscribers,
                             all_updates,
                             config_options: Mutex::new(config_options.clone()),
@@ -1787,7 +2016,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         current_session = Some(managed);
                     }
                     Err(err) => {
-                        kill_acp_child(&mut child).await;
+                        stop_process(process).await;
                         let _ = tx.send(
                             serde_json::json!({ "type": "error", "message": err }).to_string(),
                         );
@@ -1902,11 +2131,10 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         .unwrap()
                         .remove(request_id);
                     if let Some(pending) = pending {
-                        let reply = match option_id {
-                            Some(option) => selected_permission_reply(pending.rpc_id, option),
-                            None => cancelled_permission_reply(pending.rpc_id),
-                        };
-                        let _ = pending.reply.send(reply);
+                        match option_id {
+                            Some(option) => pending.select(option),
+                            None => pending.cancel(),
+                        }
                     }
                 }
             }
