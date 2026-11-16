@@ -1179,7 +1179,9 @@ pub fn reap_idle_sessions() {
             }
             let grace = idle_grace();
             let limit = if *sess.status.lock().unwrap() == "running" {
-                grace.saturating_mul(3)
+                // A turn that is still working keeps the old 30 minute budget
+                // even if the browser went away; an idle thread gets 3.
+                grace.saturating_mul(10)
             } else {
                 grace
             };
