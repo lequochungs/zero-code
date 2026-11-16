@@ -150,6 +150,33 @@ export class WorkflowStore {
       CREATE INDEX IF NOT EXISTS idx_run_steps_run ON run_steps(run_id);
       CREATE INDEX IF NOT EXISTS idx_gates_run ON gates(run_id);
       CREATE INDEX IF NOT EXISTS idx_gates_status ON gates(status);
+
+      CREATE TABLE IF NOT EXISTS chat_conversations (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT,
+        thinking TEXT,
+        config TEXT,
+        config_options TEXT,
+        models TEXT,
+        status TEXT NOT NULL DEFAULT 'idle',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_conversations_ws ON chat_conversations(workspace_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS chat_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT NOT NULL,
+        metadata TEXT,
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_conv ON chat_messages(conversation_id, created_at ASC);
     `);
 
     const countRow = this.db

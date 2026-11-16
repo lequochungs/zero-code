@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { fetchAgentConfig } from "../api/agent-config";
+import { fetchChatConversation, fetchChatMessages } from "../api/workspaces";
 import type {
   AgentClientMessage,
   AgentConfigOption,
@@ -924,8 +925,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
       let session = get().sessions[key];
       if (!session) {
         session = emptySession(workspaceId, provider);
-        session.running = true;
-        session.activity = "Opening conversation…";
+        session.running = false; // Do not assume running
+        session.activity = null;
         session.resuming = sessionId;
         set({
           sessions: {
@@ -943,6 +944,82 @@ export const useChatStore = create<ChatStore>((set, get) => {
         });
         rememberSession(workspaceId, { sessionId, provider });
       }
+
+      // Fast-load from backend SQLite DB (messages, config, model, thinking, status)
+      void Promise.all([
+        fetchChatConversation(sessionId).catch(() => null),
+        fetchChatMessages(sessionId).catch(() => null),
+      ]).then(([convRes, msgsRes]) => {
+        if (convRes?.conversation || msgsRes?.messages) {
+          update(key, (curr) => {
+            const conv = convRes?.conversation;
+            const msgs = msgsRes?.messages ?? [];
+            const parsedConfig = conv?.config
+              ? (JSON.parse(conv.config) as Record<string, string>)
+              : curr.config;
+            const parsedConfigOptions = conv?.config_options
+              ? (JSON.parse(conv.config_options) as AgentConfigOption[])
+              : curr.configOptions;
+            const parsedModels = conv?.models
+              ? (JSON.parse(conv.models) as AgentModelOption[])
+              : curr.models;
+
+            const dbEntries: ChatEntry[] = msgs.map((m) => {
+              let parsedMeta: Record<string, unknown> | null = null;
+              if (m.metadata) {
+                try {
+                  parsedMeta = JSON.parse(m.metadata) as Record<
+                    string,
+                    unknown
+                  >;
+                } catch {
+                  // ignore
+                }
+              }
+              if (m.kind === "tool") {
+                return {
+                  id: m.id,
+                  kind: "tool",
+                  toolCallId: (parsedMeta?.toolCallId as string) || m.id,
+                  title: (parsedMeta?.title as string) || "Tool call",
+                  status:
+                    (parsedMeta?.status as
+                      "pending" | "running" | "completed" | "failed") ||
+                    "completed",
+                  startedAt: m.created_at,
+                  completedAt: m.created_at,
+                  command: parsedMeta?.command as string | undefined,
+                  output: parsedMeta?.output as string | undefined,
+                };
+              }
+              return {
+                id: m.id,
+                kind:
+                  m.kind === "user"
+                    ? "user"
+                    : m.kind === "thought"
+                      ? "thought"
+                      : m.kind === "error"
+                        ? "error"
+                        : "agent",
+                text: m.text,
+              };
+            });
+
+            return {
+              ...curr,
+              sessionId,
+              running: conv?.status === "running",
+              activity: conv?.status === "running" ? "Working…" : null,
+              config: parsedConfig,
+              configOptions: parsedConfigOptions,
+              models: parsedModels,
+              entries: dbEntries.length > 0 ? dbEntries : curr.entries,
+            };
+          });
+        }
+      });
+
       connect(key);
       send(key, {
         type: "resume",

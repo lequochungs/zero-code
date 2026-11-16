@@ -233,6 +233,11 @@ async fn main() {
         // ACP Agent Catalog & Sessions
         .route("/api/agent/config", get(acp::get_agent_config))
         .route("/api/agent/sessions", get(acp::get_agent_sessions))
+        .route(
+            "/api/chat/conversations/{id}",
+            get(acp::get_chat_conversation).delete(acp::delete_chat_conversation),
+        )
+        .route("/api/chat/conversations/{id}/messages", get(acp::get_chat_messages))
         // TryCua Desktop VM
         .route("/api/cua/status", get(cua::handle_cua_status))
         .route("/api/cua/action", post(cua::handle_cua_action))

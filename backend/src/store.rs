@@ -70,6 +70,32 @@ pub struct GateRecord {
     pub comment: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatConversationRecord {
+    pub id: String,
+    pub workspace_id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub config: Option<String>,
+    pub config_options: Option<String>,
+    pub models: Option<String>,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessageRecord {
+    pub id: String,
+    pub conversation_id: String,
+    pub kind: String,
+    pub text: String,
+    pub metadata: Option<String>,
+    pub created_at: i64,
+}
+
 pub struct WorkflowStore {
     conn: Mutex<Connection>,
 }
@@ -184,6 +210,33 @@ impl WorkflowStore {
               comment TEXT,
               FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS chat_conversations (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              model TEXT,
+              thinking TEXT,
+              config TEXT,
+              config_options TEXT,
+              models TEXT,
+              status TEXT NOT NULL DEFAULT 'idle',
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_conversations_ws ON chat_conversations(workspace_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+              id TEXT PRIMARY KEY,
+              conversation_id TEXT NOT NULL,
+              kind TEXT NOT NULL,
+              text TEXT NOT NULL,
+              metadata TEXT,
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_chat_messages_conv ON chat_messages(conversation_id, created_at ASC);
             ",
         )
         .expect("failed to initialize SQLite tables");
@@ -638,5 +691,185 @@ impl WorkflowStore {
             "UPDATE gates SET status = ?1, resolved_at = ?2, resolved_by = ?3, comment = ?4 WHERE id = ?5",
             params![status, now, resolved_by, comment, gate_id],
         );
+    }
+
+    // --- Chat Conversations & Messages ---
+
+    pub fn upsert_conversation(
+        &self,
+        id: &str,
+        workspace_id: &str,
+        title: &str,
+        provider: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+        config: Option<&str>,
+        config_options: Option<&str>,
+        models: Option<&str>,
+        status: &str,
+    ) {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO chat_conversations (id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                provider = excluded.provider,
+                model = COALESCE(excluded.model, chat_conversations.model),
+                thinking = COALESCE(excluded.thinking, chat_conversations.thinking),
+                config = COALESCE(excluded.config, chat_conversations.config),
+                config_options = COALESCE(excluded.config_options, chat_conversations.config_options),
+                models = COALESCE(excluded.models, chat_conversations.models),
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            params![id, workspace_id, title, provider, model, thinking, config, config_options, models, status, now],
+        );
+    }
+
+    pub fn update_conversation_status(&self, id: &str, status: &str) {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE chat_conversations SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, id],
+        );
+    }
+
+    pub fn update_conversation_config(
+        &self,
+        id: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+        config: Option<&str>,
+        config_options: Option<&str>,
+        models: Option<&str>,
+    ) {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE chat_conversations SET
+                model = COALESCE(?1, model),
+                thinking = COALESCE(?2, thinking),
+                config = COALESCE(?3, config),
+                config_options = COALESCE(?4, config_options),
+                models = COALESCE(?5, models),
+                updated_at = ?6
+             WHERE id = ?7",
+            params![model, thinking, config, config_options, models, now, id],
+        );
+    }
+
+    pub fn get_conversation(&self, id: &str) -> Option<ChatConversationRecord> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at
+             FROM chat_conversations WHERE id = ?1",
+            params![id],
+            |row| {
+                Ok(ChatConversationRecord {
+                    id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    title: row.get(2)?,
+                    provider: row.get(3)?,
+                    model: row.get(4)?,
+                    thinking: row.get(5)?,
+                    config: row.get(6)?,
+                    config_options: row.get(7)?,
+                    models: row.get(8)?,
+                    status: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn list_conversations_for_workspace(&self, workspace_id: &str) -> Vec<ChatConversationRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at
+                 FROM chat_conversations WHERE workspace_id = ?1 ORDER BY updated_at DESC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![workspace_id], |row| {
+                Ok(ChatConversationRecord {
+                    id: row.get(0)?,
+                    workspace_id: row.get(1)?,
+                    title: row.get(2)?,
+                    provider: row.get(3)?,
+                    model: row.get(4)?,
+                    thinking: row.get(5)?,
+                    config: row.get(6)?,
+                    config_options: row.get(7)?,
+                    models: row.get(8)?,
+                    status: row.get(9)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    pub fn add_chat_message(
+        &self,
+        id: &str,
+        conversation_id: &str,
+        kind: &str,
+        text: &str,
+        metadata: Option<&str>,
+    ) {
+        let now = now_ms();
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO chat_messages (id, conversation_id, kind, text, metadata, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                text = excluded.text,
+                metadata = excluded.metadata",
+            params![id, conversation_id, kind, text, metadata, now],
+        );
+        let _ = conn.execute(
+            "UPDATE chat_conversations SET updated_at = ?1 WHERE id = ?2",
+            params![now, conversation_id],
+        );
+    }
+
+    pub fn get_chat_messages(&self, conversation_id: &str) -> Vec<ChatMessageRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, conversation_id, kind, text, metadata, created_at
+                 FROM chat_messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(params![conversation_id], |row| {
+                Ok(ChatMessageRecord {
+                    id: row.get(0)?,
+                    conversation_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    text: row.get(3)?,
+                    metadata: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .unwrap();
+        rows.filter_map(|r| r.ok()).collect()
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM chat_messages WHERE conversation_id = ?1", params![id]);
+        let affected = conn
+            .execute("DELETE FROM chat_conversations WHERE id = ?1", params![id])
+            .unwrap_or(0);
+        affected > 0
     }
 }

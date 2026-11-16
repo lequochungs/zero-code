@@ -179,3 +179,47 @@ export function fetchWorkspaceDiff(
     workspacePath(id, "diff", `?path=${encodeURIComponent(path)}`),
   );
 }
+
+export interface ChatConversationDetail {
+  id: string;
+  workspace_id: string;
+  title: string;
+  provider: string;
+  model: string | null;
+  thinking: string | null;
+  config: string | null;
+  config_options: string | null;
+  models: string | null;
+  status: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChatMessageDetail {
+  id: string;
+  conversation_id: string;
+  kind: "user" | "agent" | "thought" | "tool" | "error";
+  text: string;
+  metadata: string | null;
+  created_at: number;
+}
+
+export function fetchChatConversation(
+  id: string,
+): Promise<{ conversation: ChatConversationDetail }> {
+  return request(`/api/chat/conversations/${encodeURIComponent(id)}`);
+}
+
+export function fetchChatMessages(
+  id: string,
+): Promise<{ messages: ChatMessageDetail[] }> {
+  return request(`/api/chat/conversations/${encodeURIComponent(id)}/messages`);
+}
+
+export function deleteChatConversation(
+  id: string,
+): Promise<{ deleted: boolean }> {
+  return request(`/api/chat/conversations/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
