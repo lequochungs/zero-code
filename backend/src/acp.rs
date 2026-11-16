@@ -38,7 +38,7 @@ fn catalog_cache() -> &'static Mutex<HashMap<String, (Instant, serde_json::Value
     CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn spawn_acp_command(
+pub(crate) fn spawn_acp_command(
     cmd_name: &str,
     args: &[String],
     cwd: &str,
@@ -62,7 +62,7 @@ fn spawn_acp_command(
     cmd.spawn()
 }
 
-async fn kill_acp_child(child: &mut Child) {
+pub(crate) async fn kill_acp_child(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = std::process::Command::new("kill")
@@ -72,7 +72,7 @@ async fn kill_acp_child(child: &mut Child) {
     let _ = child.kill().await;
 }
 
-fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
+pub(crate) fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
     let mut env_map = HashMap::new();
     match provider {
         "agy" => ("agy".to_string(), vec!["acp".to_string()], env_map),
@@ -188,35 +188,14 @@ fn normalize_models(raw: Option<&serde_json::Value>) -> Vec<serde_json::Value> {
     out
 }
 
-fn normalize_session_list(raw: Option<&serde_json::Value>, provider: &str) -> Vec<serde_json::Value> {
-    let Some(arr) = raw
-        .and_then(|v| v.get("sessions"))
-        .and_then(|v| v.as_array())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(sid) = item.get("sessionId").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let title = item
-            .get("title")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Untitled conversation");
-        let updated_at = item
-            .get("updatedAt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("1970-01-01T00:00:00.000Z");
-        out.push(serde_json::json!({
-            "sessionId": sid,
-            "title": title,
-            "updatedAt": updated_at,
-            "provider": provider,
-        }));
+/// Copy the history the agent CLIs keep on disk into our own store.
+pub async fn migrate_chat_history(State(state): State<Arc<AppState>>) -> Response {
+    let mut imported = 0;
+    for workspace in state.workspaces.list() {
+        imported += crate::chat_migrate::migrate_workspace(&state.store, &workspace.id, &workspace.path)
+            .await;
     }
-    out
+    Json(serde_json::json!({ "imported": imported })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -322,72 +301,6 @@ pub struct SessionsQuery {
     provider: Option<String>,
 }
 
-async fn fetch_workspace_sessions(cwd: &str, provider: &str) -> Result<Vec<serde_json::Value>, String> {
-    let (cmd_name, args, extra_env) = resolve_provider_command(provider);
-
-    let mut child = spawn_acp_command(&cmd_name, &args, cwd, &extra_env, false)
-        .map_err(|e| format!("Failed to spawn {cmd_name}: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-
-    let init_msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
-        }
-    });
-    stdin
-        .write_all(format!("{init_msg}\n").as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let _ = tokio::time::timeout(Duration::from_secs(10), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-
-    let list_msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/list",
-        "params": {
-            "cwd": cwd,
-            "cursor": serde_json::Value::Null,
-        }
-    });
-    stdin
-        .write_all(format!("{list_msg}\n").as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-
-    let mut sessions = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                    sessions = normalize_session_list(val.get("result"), provider);
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-
-    kill_acp_child(&mut child).await;
-    Ok(sessions)
-}
-
 pub async fn get_agent_sessions(
     State(state): State<Arc<AppState>>,
     Query(q): Query<SessionsQuery>,
@@ -399,56 +312,61 @@ pub async fn get_agent_sessions(
         )
             .into_response();
     };
-    let Some(ws) = state.workspaces.get(&ws_id) else {
+    if state.workspaces.get(&ws_id).is_none() {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Workspace not found" })),
         )
             .into_response();
-    };
-    let provider = q.provider.unwrap_or_else(|| "codex".to_string());
-    // Read from our own SQLite store first
-    let db_convs = state.store.list_conversations_for_workspace(&ws_id);
-    let mut db_sessions: Vec<serde_json::Value> = db_convs
-        .into_iter()
-        .map(|c| {
-            let updated_iso = chrono::DateTime::from_timestamp_millis(c.updated_at)
-                .map(|dt| dt.to_rfc3339())
-                .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string());
-            let cfg_opts: Vec<serde_json::Value> = c.config_options.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let mdls: Vec<serde_json::Value> = c.models.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            let cfg: serde_json::Value = c.config.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
-            serde_json::json!({
-                "sessionId": c.id,
-                "title": c.title,
-                "provider": c.provider,
-                "updatedAt": updated_iso,
-                "status": c.status,
-                "model": c.model,
-                "thinking": c.thinking,
-                "config": cfg,
-                "configOptions": cfg_opts,
-                "models": mdls,
-            })
-        })
-        .collect();
-
-    // Also fetch from provider agent and merge without duplicates
-    if let Ok(agent_sessions) = fetch_workspace_sessions(&ws.path, &provider).await {
-        for s in agent_sessions {
-            if let Some(sid) = s.get("sessionId").and_then(|v| v.as_str()) {
-                if !db_sessions.iter().any(|d| d.get("sessionId").and_then(|v| v.as_str()) == Some(sid)) {
-                    db_sessions.push(s);
-                }
-            }
-        }
     }
 
-    Json(serde_json::json!({
-        "sessions": db_sessions,
-        "errors": [],
-    }))
-    .into_response()
+    // The sidebar reads our own store: the agent CLIs are only asked to run a
+    // thread, never to be the index of one.
+    let mut sessions: Vec<serde_json::Value> = Vec::new();
+    for conv in state.store.list_conversations_for_workspace(&ws_id) {
+        if let Some(provider) = q.provider.as_deref() {
+            if provider != conv.provider {
+                continue;
+            }
+        }
+        sessions.push(conversation_summary(&conv));
+    }
+
+    Json(serde_json::json!({ "sessions": sessions, "errors": [] })).into_response()
+}
+
+fn conversation_summary(conv: &crate::store::ChatConversationRecord) -> serde_json::Value {
+    let updated_at = chrono::DateTime::from_timestamp_millis(conv.updated_at)
+        .map(|d| d.to_rfc3339())
+        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string());
+    let config: serde_json::Value = conv
+        .config
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or(serde_json::json!({}));
+    let config_options: serde_json::Value = conv
+        .config_options
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+    let models: serde_json::Value = conv
+        .models
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+    serde_json::json!({
+        "sessionId": conv.id,
+        "title": if conv.title.is_empty() { "Untitled conversation" } else { conv.title.as_str() },
+        "provider": conv.provider,
+        "updatedAt": updated_at,
+        "status": conv.status,
+        "running": conv.status == "running",
+        "model": conv.model,
+        "thinking": conv.thinking,
+        "config": config,
+        "configOptions": config_options,
+        "models": models,
+    })
 }
 
 pub async fn run_acp_agent_step(
@@ -732,7 +650,22 @@ fn merge_tool_update(target: &mut serde_json::Value, update: &serde_json::Value)
 ///
 /// Streamed chunks become at most one message per contiguous kind, tool calls
 /// keep their final merged payload, and both stay in the order they happened.
-fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<String>)> {
+pub(crate) fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<String>)> {
+    turn_rows_impl(updates, false)
+}
+
+/// Same merge rules, but keeps the prompts too: a replayed transcript carries
+/// its user turns, while the live socket sends them as `start`/`message`.
+pub(crate) fn turn_rows_with_user(
+    updates: &[serde_json::Value],
+) -> Vec<(String, String, Option<String>)> {
+    turn_rows_impl(updates, true)
+}
+
+fn turn_rows_impl(
+    updates: &[serde_json::Value],
+    include_user: bool,
+) -> Vec<(String, String, Option<String>)> {
     let mut rows: Vec<(String, String, Option<String>)> = Vec::new();
     let mut pending: Option<(String, String)> = None;
     let mut tools: Vec<(String, serde_json::Value)> = Vec::new();
@@ -747,6 +680,18 @@ fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<Strin
     for u in updates {
         let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
         match kind {
+            "user_message_chunk" if include_user => {
+                let text = u
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                flush_pending(&mut pending, &mut rows);
+                rows.push(("user".to_string(), text.trim().to_string(), None));
+            }
             "agent_message_chunk" | "agent_thought_chunk" => {
                 let role = if kind == "agent_thought_chunk" { "thought" } else { "agent" };
                 let text = u
@@ -1034,45 +979,42 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let provider = msg
-                    .get("provider")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("codex")
-                    .to_string();
-                if let Some(ws) = state.workspaces.get(&ws_id) {
-                    let tx_list = tx.clone();
-                    tokio::spawn(async move {
-                        let mut sessions = fetch_workspace_sessions(&ws.path, &provider)
-                            .await
-                            .unwrap_or_default();
-                        let active_ids: Vec<(String, bool)> = managed_sessions()
-                            .lock()
-                            .unwrap()
-                            .values()
-                            .filter(|s| s.workspace_id == ws_id && s.alive.load(Ordering::SeqCst))
-                            .map(|s| {
-                                (
-                                    s.session_id.clone(),
-                                    *s.status.lock().unwrap() == "running",
-                                )
-                            })
-                            .collect();
-                        for (aid, running) in active_ids {
-                            if let Some(found) = sessions.iter_mut().find(|item| {
-                                item.get("sessionId").and_then(|v| v.as_str()) == Some(aid.as_str())
-                            }) {
-                                found["running"] = serde_json::Value::Bool(running);
-                            }
+                if state.workspaces.get(&ws_id).is_some() {
+                    // Same source as the REST endpoint: our own store. An
+                    // in-memory session that is still streaming is the only
+                    // thing that can make a stored row "running".
+                    let mut sessions: Vec<serde_json::Value> = state
+                        .store
+                        .list_conversations_for_workspace(&ws_id)
+                        .iter()
+                        .map(conversation_summary)
+                        .collect();
+                    let live: Vec<(String, bool)> = managed_sessions()
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|s| s.workspace_id == ws_id && s.alive.load(Ordering::SeqCst))
+                        .map(|s| (s.session_id.clone(), *s.status.lock().unwrap() == "running"))
+                        .collect();
+                    for (session_id, running) in live {
+                        if let Some(found) = sessions
+                            .iter_mut()
+                            .find(|item| item["sessionId"].as_str() == Some(session_id.as_str()))
+                        {
+                            found["running"] = serde_json::Value::Bool(running);
+                            found["status"] = serde_json::Value::String(
+                                if running { "running" } else { "idle" }.to_string(),
+                            );
                         }
-                        let _ = tx_list.send(
-                            serde_json::json!({
-                                "type": "sessions",
-                                "workspaceId": ws_id,
-                                "sessions": sessions,
-                            })
-                            .to_string(),
-                        );
-                    });
+                    }
+                    let _ = tx.send(
+                        serde_json::json!({
+                            "type": "sessions",
+                            "workspaceId": ws_id,
+                            "sessions": sessions,
+                        })
+                        .to_string(),
+                    );
                 }
             }
             "start" | "resume" => {

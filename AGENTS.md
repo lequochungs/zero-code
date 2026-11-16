@@ -79,6 +79,14 @@ before committing.
   preview, expandable git diffs, and a terminal tab. Chat sessions are keyed by
   workspace id in `src/stores/chat-store.ts`, so switching workspaces keeps the
   other conversation (including a running turn) alive.
+- Conversations are ours, not the agent's: `chat_conversations` /
+  `chat_messages` hold the transcript, the model and the thinking level, and the
+  sidebar reads only that table (agent CLIs are told to *run* a thread, never to
+  list one). A finished turn is written once its `session/prompt` returns, so a
+  reopened thread loads from SQLite instead of replaying thousands of
+  `session/update` frames. On startup the backend imports history that only
+  exists on disk (Codex rollouts parsed directly, AGY through `session/load`);
+  `POST /api/chat/migrate` re-runs it, e.g. after adding a workspace.
 - The panel is backed by read-only REST endpoints under `/api/workspaces/:id/*`
   (`info`, `tree`, `files`, `file`, `raw`, `git`, `diff`) in
   `src/workflow/runner/workspace.ts`, plus `GET/POST/PATCH/DELETE

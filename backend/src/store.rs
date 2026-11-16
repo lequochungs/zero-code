@@ -882,6 +882,63 @@ impl WorkflowStore {
         rows.filter_map(|r| r.ok()).collect()
     }
 
+    /// Insert a conversation exactly as an old transcript recorded it.
+    /// Existing rows win, so re-running an import never rewrites history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_conversation(
+        &self,
+        id: &str,
+        workspace_id: &str,
+        provider: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+        config: Option<&str>,
+        created_at: i64,
+        updated_at: i64,
+    ) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO chat_conversations
+                (id, workspace_id, title, provider, model, thinking, config, config_options, models, status, created_at, updated_at)
+             VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, NULL, NULL, 'idle', ?7, ?8)",
+            params![id, workspace_id, provider, model, thinking, config, created_at, updated_at],
+        );
+    }
+
+    pub fn import_conversation_title(&self, id: &str, title: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE chat_conversations SET title = ?1 WHERE id = ?2 AND (title IS NULL OR title = '')",
+            params![title, id],
+        );
+    }
+
+    /// Append one message with the timestamp the transcript recorded.
+    pub fn import_chat_message(
+        &self,
+        id: &str,
+        conversation_id: &str,
+        kind: &str,
+        text: &str,
+        metadata: Option<&str>,
+        created_at: i64,
+    ) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO chat_messages (id, conversation_id, kind, text, metadata, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, conversation_id, kind, text, metadata, created_at],
+        );
+        if kind == "user" {
+            let _ = conn.execute(
+                "UPDATE chat_conversations
+                   SET title = substr(replace(replace(?1, char(10), ' '), char(13), ' '), 1, 80)
+                 WHERE id = ?2 AND (title IS NULL OR title = '')",
+                params![text, conversation_id],
+            );
+        }
+    }
+
     pub fn delete_conversation(&self, id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute("DELETE FROM chat_messages WHERE conversation_id = ?1", params![id]);
