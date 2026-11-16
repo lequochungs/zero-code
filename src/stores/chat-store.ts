@@ -837,47 +837,57 @@ export const useChatStore = create<ChatStore>((set, get) => {
    * Fill a session from the backend's own SQLite transcript: messages, the
    * selected model/thinking level, and whether the turn is still running.
    */
-  const hydrateFromStore = (key: string, sessionId: string) => {
-    void Promise.all([
+  const hydrateFromStore = async (
+    key: string,
+    sessionId: string,
+  ): Promise<Record<string, string> | null> => {
+    const [conversation, messages] = await Promise.all([
       fetchChatConversation(sessionId).catch(() => null),
       fetchChatMessages(sessionId).catch(() => null),
-    ]).then(([conversation, messages]) => {
-      const conv = conversation?.conversation;
-      const rows = messages?.messages;
-      if (!conv && !rows?.length) return;
-      update(key, (current) => {
-        const parse = <T>(raw: string | null | undefined, fallback: T): T => {
-          if (!raw) return fallback;
-          try {
-            return JSON.parse(raw) as T;
-          } catch {
-            return fallback;
-          }
-        };
-        const entries = rows?.length ? entriesFromStore(rows) : current.entries;
-        const running = conv ? conv.status === "running" : current.running;
-        return {
-          ...current,
-          sessionId: conv?.id ?? current.sessionId,
-          running,
-          activity: running ? (current.activity ?? "Working…") : null,
-          resuming: null,
-          provider:
-            (conv?.provider as AgentProviderId | undefined) ?? current.provider,
-          config: parse<Record<string, string>>(conv?.config, current.config),
-          configOptions: parse<AgentConfigOption[]>(
-            conv?.config_options,
-            current.configOptions,
-          ),
-          models: parse<AgentModelOption[]>(conv?.models, current.models),
-          catalogProvider:
-            conv?.config_options && current.catalogProvider === null
-              ? ((conv.provider as AgentProviderId | undefined) ?? null)
-              : current.catalogProvider,
-          entries,
-        };
-      });
+    ]);
+    const conv = conversation?.conversation;
+    const rows = messages?.messages;
+    if (!conv && !rows?.length) return null;
+    update(key, (current) => {
+      const parse = <T>(raw: string | null | undefined, fallback: T): T => {
+        if (!raw) return fallback;
+        try {
+          return JSON.parse(raw) as T;
+        } catch {
+          return fallback;
+        }
+      };
+      const entries = rows?.length ? entriesFromStore(rows) : current.entries;
+      const running = conv ? conv.status === "running" : current.running;
+      return {
+        ...current,
+        sessionId: conv?.id ?? current.sessionId,
+        running,
+        activity: running ? (current.activity ?? "Working…") : null,
+        resuming: null,
+        provider:
+          (conv?.provider as AgentProviderId | undefined) ?? current.provider,
+        config: parse<Record<string, string>>(conv?.config, current.config),
+        configOptions: parse<AgentConfigOption[]>(
+          conv?.config_options,
+          current.configOptions,
+        ),
+        models: parse<AgentModelOption[]>(conv?.models, current.models),
+        catalogProvider:
+          conv?.config_options && current.catalogProvider === null
+            ? ((conv.provider as AgentProviderId | undefined) ?? null)
+            : current.catalogProvider,
+        entries,
+      };
     });
+    const stored = conversation?.conversation?.config;
+    if (!stored) return null;
+    try {
+      const parsed = JSON.parse(stored) as Record<string, string>;
+      return Object.keys(parsed).length > 0 ? parsed : null;
+    } catch {
+      return null;
+    }
   };
 
   const send = (key: string, message: AgentClientMessage) => {
@@ -1034,15 +1044,18 @@ export const useChatStore = create<ChatStore>((set, get) => {
         rememberSession(workspaceId, { sessionId, provider });
       }
 
-      hydrateFromStore(key, sessionId);
-
       connect(key);
-      send(key, {
-        type: "resume",
-        workspaceId,
-        sessionId,
-        provider,
-      });
+      // Hand the agent back the selection this thread was running, otherwise a
+      // reopened conversation silently falls back to the provider default.
+      void hydrateFromStore(key, sessionId).then((config) =>
+        send(key, {
+          type: "resume",
+          workspaceId,
+          sessionId,
+          provider,
+          ...(config ? { config } : {}),
+        }),
+      );
     },
 
     ensure: (key, workspaceId, restore = true) => {
@@ -1102,13 +1115,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
         }));
         // A reopened thread is history, not work in progress: read it from
         // the store instead of spinning "Working…" until the agent replays.
-        hydrateFromStore(key, stored.sessionId);
-        send(key, {
-          type: "resume",
-          workspaceId,
-          sessionId: stored.sessionId,
-          provider: stored.provider,
-        });
+        void hydrateFromStore(key, stored.sessionId).then((config) =>
+          send(key, {
+            type: "resume",
+            workspaceId,
+            sessionId: stored.sessionId,
+            provider: stored.provider,
+            ...(config ? { config } : {}),
+          }),
+        );
       }
     },
 

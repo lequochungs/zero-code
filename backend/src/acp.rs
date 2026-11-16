@@ -1346,15 +1346,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             "pid": pid,
                         }));
 
-                        if !config_options.is_empty() || !models.is_empty() {
-                            managed.broadcast(&serde_json::json!({
-                                "type": "config",
-                                "configOptions": config_options,
-                                "models": models,
-                            }));
-                        }
-
-                        // Apply initial user-selected config options if provided
+                        // Apply the caller's saved selection before advertising
+                        // anything: a reopened thread must keep the model and
+                        // thinking level it was running, not the adapter default.
                         if let Some(cfg_obj) = msg.get("config").and_then(|v| v.as_object()) {
                             for (cfg_id, cfg_val) in cfg_obj {
                                 if let Some(val_str) = cfg_val.as_str() {
@@ -1373,17 +1367,32 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                         let next_opts =
                                             normalize_config_options(c_res.get("configOptions"));
                                         if !next_opts.is_empty() {
-                                            *managed.config_options.lock().unwrap() =
-                                                next_opts.clone();
-                                            managed.broadcast(&serde_json::json!({
-                                                "type": "config",
-                                                "configOptions": next_opts,
-                                            }));
+                                            *managed.config_options.lock().unwrap() = next_opts;
                                         }
                                         managed.remember_config(cfg_id, cfg_val);
                                     }
                                 }
                             }
+                        }
+
+                        if !config_options.is_empty() || !models.is_empty() {
+                            // Adapters do not always echo the applied value back,
+                            // so make the advertised state match what we asked for.
+                            let mut advertised = managed.config_options.lock().unwrap().clone();
+                            let requested = managed.config_map.lock().unwrap().clone();
+                            for option in advertised.iter_mut() {
+                                let Some(id) = option.get("id").and_then(|v| v.as_str()) else {
+                                    continue;
+                                };
+                                if let Some(value) = requested.get(id) {
+                                    option["currentValue"] = value.clone();
+                                }
+                            }
+                            managed.broadcast(&serde_json::json!({
+                                "type": "config",
+                                "configOptions": advertised,
+                                "models": models,
+                            }));
                         }
 
                         if msg_type == "start" {
