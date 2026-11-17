@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import {
   X,
+  FolderGit2,
+  GitFork,
   Search,
   Play,
   SlidersHorizontal,
@@ -12,6 +14,7 @@ import {
   ShieldCheck,
   Timer,
   RotateCw,
+  GitMerge,
   Layers,
   CheckCircle2,
   GripVertical,
@@ -63,7 +66,7 @@ const CATALOG_ITEMS: NodeDefinition[] = [
     title: "AI Agent",
     category: "AI & Agents",
     badge: "AI",
-    description: "Simulated agent step (provider label only)",
+    description: "Run Codex or AGY in a workspace with app-managed models",
     icon: <Sparkles className="h-4 w-4" />,
     gradient: "from-violet-500 to-indigo-600",
   },
@@ -97,6 +100,25 @@ const CATALOG_ITEMS: NodeDefinition[] = [
     gradient: "from-blue-600 to-indigo-700",
   },
 
+  {
+    type: "workspace",
+    title: "Workspace",
+    category: "Actions",
+    badge: "REPOSITORY",
+    description:
+      "Select a registered repository and verify the event belongs to it",
+    icon: <FolderGit2 className="h-4 w-4" />,
+    gradient: "from-teal-500 to-cyan-600",
+  },
+  {
+    type: "worktree",
+    title: "Worktree",
+    category: "Actions",
+    badge: "ISOLATE",
+    description: "Create an isolated branch and directory for this run",
+    icon: <GitFork className="h-4 w-4" />,
+    gradient: "from-teal-500 to-cyan-600",
+  },
   // Actions
   {
     type: "action",
@@ -135,6 +157,15 @@ const CATALOG_ITEMS: NodeDefinition[] = [
     description: "Iterate sequentially over array items",
     icon: <RotateCw className="h-4 w-4" />,
     gradient: "from-fuchsia-600 to-pink-600",
+  },
+  {
+    type: "parallel",
+    title: "Parallel Branches",
+    category: "Flow Control",
+    badge: "FAN OUT",
+    description: "Run ordered node paths concurrently and join the results",
+    icon: <GitMerge className="h-4 w-4" />,
+    gradient: "from-sky-600 to-indigo-600",
   },
   {
     type: "subflow",
@@ -180,12 +211,13 @@ export function NodeCatalogDrawer({
             Nodes Palette
           </h3>
           <p className="text-[10px] text-sky-400 font-medium">
-            Drag & drop onto canvas
+            Drag onto canvas or click to add
           </p>
         </div>
         <button
           type="button"
           onClick={onClose}
+          aria-label="Close node palette"
           className="rounded p-1 text-neutral-400 hover:bg-neutral-800 hover:text-white"
         >
           <X className="h-4 w-4" />
@@ -201,6 +233,7 @@ export function NodeCatalogDrawer({
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search blocks..."
+            aria-label="Search node palette"
             className="w-full bg-transparent text-xs text-white placeholder-neutral-500 focus:outline-none"
           />
         </div>
@@ -209,25 +242,18 @@ export function NodeCatalogDrawer({
       {/* Draggable Items List */}
       <div className="flex-1 overflow-y-auto p-3 space-y-2">
         {filteredItems.map((item) => (
-          <div
+          <button
             key={item.type}
-            role="button"
-            tabIndex={0}
+            type="button"
             onDragStart={(e) => {
               e.dataTransfer.setData("application/reactflow/type", item.type);
               e.dataTransfer.effectAllowed = "move";
             }}
             draggable
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                onSelectType(item.type);
-              }
-            }}
             onClick={() => {
               onSelectType(item.type);
             }}
-            className="group flex cursor-grab active:cursor-grabbing items-center gap-3 rounded-xl border border-neutral-800/80 bg-neutral-900/60 p-2.5 transition-all hover:border-neutral-700 hover:bg-neutral-800/80 hover:shadow-lg"
+            className="group flex w-full cursor-grab active:cursor-grabbing items-center gap-3 rounded-xl border border-neutral-800/80 bg-neutral-900/60 p-2.5 text-left transition-all hover:border-neutral-700 hover:bg-neutral-800/80 hover:shadow-lg focus-visible:outline-2 focus-visible:outline-sky-400"
           >
             <GripVertical className="h-3.5 w-3.5 text-neutral-600 group-hover:text-neutral-400 shrink-0" />
             <div
@@ -243,7 +269,7 @@ export function NodeCatalogDrawer({
                 {item.description}
               </div>
             </div>
-          </div>
+          </button>
         ))}
       </div>
     </div>

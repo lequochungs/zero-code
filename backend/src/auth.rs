@@ -1,13 +1,13 @@
 use axum::{
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hmac::{Hmac, Mac};
 use rand::RngCore;
-use scrypt::{Params, scrypt};
+use scrypt::{scrypt, Params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::{
@@ -83,8 +83,13 @@ pub fn hash_password(password: &str, salt: Option<String>) -> (String, String) {
     // Matches Node.js crypto.scryptSync defaults: N=16384 (log_n=14), r=8, p=1, keylen=64
     let params = Params::new(14, 8, 1, 64).expect("valid scrypt params");
     let mut output = [0u8; 64];
-    scrypt(normalized.as_bytes(), salt_str.as_bytes(), &params, &mut output)
-        .expect("scrypt computation succeeded");
+    scrypt(
+        normalized.as_bytes(),
+        salt_str.as_bytes(),
+        &params,
+        &mut output,
+    )
+    .expect("scrypt computation succeeded");
     (salt_str, hex::encode(output))
 }
 
@@ -261,7 +266,13 @@ impl AuthManager {
                     entry.count += 1;
                 }
                 _ => {
-                    attempts.insert(key, AttemptRecord { count: 1, first: now });
+                    attempts.insert(
+                        key,
+                        AttemptRecord {
+                            count: 1,
+                            first: now,
+                        },
+                    );
                 }
             }
         }

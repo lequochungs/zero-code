@@ -20,14 +20,14 @@ This skill guides agents in authoring, editing, and validating declarative workf
 | `trigger`   | `connector`, `event`, `with`                                                            | Workflow entry point (`github`, `linear`, `telegram`, `webhook`, `cron`, `manual`)                                                      |
 | `condition` | `expr`                                                                                  | Evaluates a boolean JSONata expression                                                                                                  |
 | `action`    | `connector`, `action`, `with`                                                           | Performs an external action via connector (`http`, `shell`, `github`, `linear`, `telegram`, `cua`)                                      |
-| `llm`       | `prompt`, `model`, `system_prompt`, `json_schema`, `extract`                            | Direct LLM call with optional JSON schema extraction                                                                                    |
-| `agent`     | `provider`, `prompt`, `model`, `reasoning_effort`, `worktree`, `computer_use`, `budget` | Invokes ACP agent (`codex`, `agy`, `simulate`) with optional worktree isolation and desktop VM computer use (`"none"` or `"container"`) |
-| `gate`      | `prompt`, `timeout_hours`, `approvers`, `telegram_chat_id`                              | Pauses run for human-in-the-loop approval (inbox and Telegram buttons)                                                                  |
-| `wait`      | `seconds`                                                                               | Pauses execution for a configured number of seconds                                                                                     |
-| `loop`      | `over`, `as`, `max_iterations`                                                          | Iterates over an array expression                                                                                                       |
-| `parallel`  | `branches`                                                                              | Executes multiple parallel branches concurrently                                                                                        |
-| `subflow`   | `workflow_id`, `version`, `inputs`                                                      | Triggers a reusable sub-workflow                                                                                                        |
-| `code`      | `language`, `script`, `timeout_ms`                                                      | Runs inline JavaScript within the execution sandbox                                                                                     |
+| `llm`       | `provider`, `model`, `prompt`, `system_prompt`, `temperature`, `output_schema`          | Direct Chat Completions call through an app-managed provider                                                                            |
+| `agent`     | `provider`, `llm_provider`, `model`, `workspace_from`, `prompt`, `computer_use`, `budget` | Invokes ACP engine `codex` or `agy` with an app-managed model connection                                                               |
+| `gate`      | `channel`, `prompt`, `timeout`, `on_timeout`                                            | Pauses run for human-in-the-loop approval (inbox and Telegram buttons)                                                                  |
+| `wait`      | `duration` or `until`                                                                   | Waits for a relative duration (`500ms`, `10s`, `5m`, `1h`, `2d`) or an ISO-8601 timestamp                                               |
+| `loop`      | `over`, `as`, `max_iterations`, `body`                                                  | Iterates over an array expression and executes an ordered node path                                                                     |
+| `parallel`  | `branches`, `join`                                                                      | Executes ordered node paths concurrently and joins with `all` or `any`                                                                  |
+| `subflow`   | `workflow_id`, `version`, `with`                                                        | Starts a child run using rendered payload fields                                                                                        |
+| `code`      | `language`, `code`, `timeout_ms`                                                        | Runs inline JavaScript or Bash on the backend host with a timeout; this is not an OS sandbox                                             |
 | `const`     | `values`                                                                                | Defines constant key-value pairs accessible to downstream nodes                                                                         |
 | `end`       | `output`, `message`                                                                     | Workflow completion node                                                                                                                |
 
@@ -41,13 +41,34 @@ Before saving or importing a workflow, ensure:
 4. If loops/cycles exist, `[limits.max_loops]` must be explicitly defined.
 5. All nodes must be reachable from the trigger.
 6. All JSONata expressions and `{{ ... }}` tags have valid syntax.
-7. Connectors, events, and actions match registered connectors:
+7. `loop.body` is a non-empty array of node IDs. `parallel.branches` contains at
+   least two non-empty arrays of node IDs. Path nodes count toward reachability.
+8. `wait` defines exactly one useful time source: `duration` or `until`.
+9. `subflow.with` is the child trigger payload. Use `version = "latest"` or a
+   positive immutable version number.
+10. Connectors, events, and actions match registered connectors:
    - `http`: `request` (url, method, headers, body)
    - `shell`: `exec` (command, cwd, env, timeout_ms)
-   - `github`: `create_issue`, `create_pr`, `add_comment`
-   - `linear`: `create_issue`, `update_issue`
-   - `telegram`: `send_message`
+   - `git`: `publish` (message)
+   - `github`: `issue.get`, `issue.create`, `issue.comment`, `label.add`,
+     `pull_request.create`, `pull_request.review`, `pull_request.merge`
+   - `linear`: `issue.create`, `issue.update_state`, `issue.comment`
+   - `telegram`: `message.send`, `message.send_approval`
    - `cua`: `desktop.screenshot`, `desktop.click`, `desktop.type_text`, `desktop.exec`
+
+### Agent Engine, Provider, and Model
+
+An Agent node has two independent choices:
+
+```toml
+provider = "codex"          # ACP engine: codex or agy
+llm_provider = "boltpixel"  # app registry provider ID
+model = "gpt-6.1-sol"       # model ID from that provider's catalog
+```
+
+Omit `llm_provider` and `model` to use the app default provider/model. Use the
+real IDs shown in Settings; the values above illustrate the shape. `provider =
+"simulate"` remains available for deterministic offline runs.
 
 ### Computer Use in Agent Nodes
 
@@ -79,18 +100,50 @@ event = "issues.opened"
   y = 50
 
 [[nodes]]
+id = "workspace"
+type = "workspace"
+workspace_id = "replace-with-registered-workspace-id"
+repository = "{{ trigger.data.repository.full_name }}"
+base_branch = "main"
+  [nodes.ui]
+  x = 380
+  y = 50
+
+[[nodes]]
+id = "worktree"
+type = "worktree"
+workspace_from = "workspace"
+  [nodes.ui]
+  x = 660
+  y = 50
+
+[[nodes]]
+id = "read_issue"
+type = "action"
+connector = "github"
+action = "issue.get"
+  [nodes.with]
+  repo = "{{ nodes.workspace.output.repository }}"
+  issue_number = "{{ trigger.data.issue.number }}"
+  [nodes.ui]
+  x = 940
+  y = 50
+
+[[nodes]]
 id = "is_bug"
 type = "condition"
 expr = "'bug' in trigger.data.issue.labels.name"
   [nodes.ui]
-  x = 100
-  y = 150
+  x = 1220
+  y = 50
 
 [[nodes]]
 id = "agent_fix"
 type = "agent"
 provider = "codex"
-workspace = "worktree"
+llm_provider = "boltpixel"
+model = "gpt-6.1-sol"
+workspace_from = "worktree"
 prompt = """
 Fix the bug described in issue #{{ trigger.data.issue.number }}: {{ trigger.data.issue.title }}
 Description:
@@ -99,8 +152,20 @@ Description:
   [nodes.budget]
   max_minutes = 20
   [nodes.ui]
-  x = 100
-  y = 280
+  x = 1500
+  y = 50
+
+[[nodes]]
+id = "publish"
+type = "action"
+connector = "git"
+action = "publish"
+workspace_from = "worktree"
+  [nodes.with]
+  message = "Fix issue #{{ trigger.data.issue.number }}"
+  [nodes.ui]
+  x = 1780
+  y = 50
 
 [[nodes]]
 id = "open_pr"
@@ -108,17 +173,30 @@ type = "action"
 connector = "github"
 action = "pull_request.create"
   [nodes.with]
-  repo = "{{ trigger.data.repository.full_name }}"
-  head = "{{ nodes.agent_fix.output.branch }}"
-  base = "main"
+  repo = "{{ nodes.workspace.output.repository }}"
+  head = "{{ nodes.worktree.output.branch }}"
+  base = "{{ nodes.workspace.output.base_branch }}"
   title = "Fix: {{ trigger.data.issue.title }}"
   body = "Closes #{{ trigger.data.issue.number }}\n\nAuto-generated by ACP Codex Agent"
+  marker = "{{ nodes.read_issue.output.marker }}"
   [nodes.ui]
-  x = 100
-  y = 420
+  x = 2060
+  y = 50
 
 [[edges]]
 from = "trigger"
+to = "workspace"
+
+[[edges]]
+from = "workspace"
+to = "worktree"
+
+[[edges]]
+from = "worktree"
+to = "read_issue"
+
+[[edges]]
+from = "read_issue"
 to = "is_bug"
 
 [[edges]]
@@ -128,8 +206,11 @@ when = "true"
 
 [[edges]]
 from = "agent_fix"
+to = "publish"
+
+[[edges]]
+from = "publish"
 to = "open_pr"
-when = "nodes.agent_fix.output.status = 'done'"
 ```
 
 ## 5. CLI Verification

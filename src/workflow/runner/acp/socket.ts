@@ -84,7 +84,7 @@ class AgentSocketSession {
           await this.listSessions(message.workspaceId, message.provider);
           break;
         case "config":
-          if (this.session) {
+          if (this.session && !message.configId.startsWith("__")) {
             await this.session.setConfig(message.configId, message.value);
           }
           break;
@@ -166,7 +166,10 @@ class AgentSocketSession {
       }
     }
 
-    const provider = resolveAcpProvider(providerId ?? "codex");
+    const provider = resolveAcpProvider(
+      providerId ?? "codex",
+      config?.__llm_provider ?? (sessionId ? "native" : undefined),
+    );
     if (!provider) {
       send(this.ws, {
         type: "error",

@@ -37,16 +37,21 @@ export function VariablePicker({
   ];
 
   for (const node of nodes) {
-    if (node.type === "agent") {
+    if (node.type === "workspace" || node.type === "worktree") {
+      for (const key of node.type === "workspace"
+        ? ["cwd", "repository", "base_branch"]
+        : ["cwd", "branch", "base_commit", "base_branch"]) {
+        variables.push({
+          label: `nodes.${node.id}.output.${key}`,
+          value: `nodes.${node.id}.output.${key}`,
+          desc: `${key} from ${node.name || node.id}`,
+        });
+      }
+    } else if (node.type === "agent") {
       variables.push({
         label: `nodes.${node.id}.output.status`,
         value: `nodes.${node.id}.output.status`,
         desc: `Status of agent ${node.id}`,
-      });
-      variables.push({
-        label: `nodes.${node.id}.output.branch`,
-        value: `nodes.${node.id}.output.branch`,
-        desc: `Git branch created by agent ${node.id}`,
       });
       variables.push({
         label: `nodes.${node.id}.output.summary`,
@@ -58,6 +63,39 @@ export function VariablePicker({
         label: `nodes.${node.id}.output`,
         value: `nodes.${node.id}.output`,
         desc: `Result of action ${node.id}`,
+      });
+    } else if (node.type === "llm") {
+      for (const [key, desc] of [
+        ["text", "Generated text"],
+        ["data", "Structured model output"],
+        ["model", "Model used by the request"],
+        ["summary", "Short model summary"],
+      ]) {
+        variables.push({
+          label: `nodes.${node.id}.output.${key}`,
+          value: `nodes.${node.id}.output.${key}`,
+          desc: `${desc} from ${node.name || node.id}`,
+        });
+      }
+    } else if (node.type === "const") {
+      for (const key of Object.keys(node.values || {})) {
+        variables.push({
+          label: `nodes.${node.id}.output.${key}`,
+          value: `nodes.${node.id}.output.${key}`,
+          desc: `Constant ${key} from ${node.name || node.id}`,
+        });
+      }
+    } else if (node.type === "condition") {
+      variables.push({
+        label: `nodes.${node.id}.output.result`,
+        value: `nodes.${node.id}.output.result`,
+        desc: `Boolean result of ${node.name || node.id}`,
+      });
+    } else if (node.type === "end") {
+      variables.push({
+        label: `nodes.${node.id}.output`,
+        value: `nodes.${node.id}.output`,
+        desc: `Result returned by workflow ${node.name || node.id}`,
       });
     }
   }

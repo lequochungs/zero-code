@@ -16,6 +16,7 @@ import type { Workflow, WorkflowNode } from "../workflow/core/types";
 import type { AgentProviderId } from "../workflow/core/agent-protocol";
 import { toToml } from "../workflow/core/stringify";
 import { validateWorkflow } from "../workflow/core/validate";
+import { isActionExecutable } from "../workflow/core/registry";
 import { WorkflowCanvas } from "../components/features/workflow/editor/WorkflowCanvas";
 import { WorkflowPropertiesPanel } from "../components/features/workflow/properties/WorkflowPropertiesPanel";
 import { WorkflowTomlDrawer } from "../components/features/workflow/editor/WorkflowTomlDrawer";
@@ -44,6 +45,8 @@ export default function WorkflowEditorPage() {
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [notFound, setNotFound] = useState(false);
+  const [showIssues, setShowIssues] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
   // Drawers and Modals
   const [showTomlDrawer, setShowTomlDrawer] = useState(false);
@@ -117,14 +120,14 @@ export default function WorkflowEditorPage() {
 
   const handleSave = async () => {
     if (!workflow) return;
+    setSaveError("");
     try {
       setSaving(true);
       const tomlToSave = toToml(workflow);
       const validation = validateWorkflow(workflow);
       if (!validation.valid) {
-        alert(
-          `Cannot save invalid workflow:\n${validation.errors.map((e) => `• ${e.message}`).join("\n")}`,
-        );
+        setShowIssues(true);
+        document.getElementById("workflow-issues")?.focus();
         setSaving(false);
         return;
       }
@@ -134,7 +137,7 @@ export default function WorkflowEditorPage() {
       setTimeout(() => setSaveSuccess(false), 2000);
       load();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : String(err));
+      setSaveError(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
     }
@@ -168,6 +171,18 @@ export default function WorkflowEditorPage() {
   }
 
   const validation = validateWorkflow(workflow);
+  const runtimeIssues = workflow.nodes.flatMap((n) => {
+    const prefix = n.name || n.id;
+    if (n.type === "action" && !isActionExecutable(n.connector, n.action))
+      return [
+        {
+          nodeId: n.id,
+          message: `${prefix}: ${n.connector}/${n.action} is not implemented on this backend.`,
+        },
+      ];
+    return [];
+  });
+  const issues = [...validation.errors, ...runtimeIssues];
 
   return (
     <div className="flex h-full w-full flex-col bg-neutral-950 text-neutral-100 overflow-hidden">
@@ -182,14 +197,16 @@ export default function WorkflowEditorPage() {
             <span className="hidden sm:inline">Workflows</span>
           </Link>
           <div className="h-4 w-px bg-neutral-800" />
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="font-semibold text-sm text-white">
-                {workflow.name}
-              </span>
-              <span className="hidden rounded bg-neutral-800 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400 sm:inline">
-                {workflow.id}
-              </span>
+              <input
+                aria-label="Workflow name"
+                value={workflow.name}
+                onChange={(e) =>
+                  handleUpdateWorkflow({ ...workflow, name: e.target.value })
+                }
+                className="min-w-0 w-52 rounded border border-transparent bg-transparent px-1 py-1 text-sm font-semibold text-white hover:border-neutral-700 focus-visible:outline-2 focus-visible:outline-sky-400"
+              />
               {isDirty && (
                 <span
                   className="h-2 w-2 rounded-full bg-amber-400"
@@ -202,14 +219,17 @@ export default function WorkflowEditorPage() {
 
         {/* Action Controls */}
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-          {!validation.valid && (
-            <div
+          {issues.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowIssues((v) => !v)}
+              aria-expanded={showIssues}
+              aria-controls="workflow-issues"
               className="flex items-center gap-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-400"
-              title={validation.errors.map((e) => e.message).join("\n")}
             >
               <AlertCircle className="h-3.5 w-3.5" />
-              <span>{validation.errors.length} issue(s)</span>
-            </div>
+              <span>{issues.length} issue(s)</span>
+            </button>
           )}
 
           <button
@@ -218,7 +238,7 @@ export default function WorkflowEditorPage() {
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-700 sm:px-3"
           >
             <Code className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">TOML</span>
+            <span className="hidden 2xl:inline">TOML</span>
           </button>
 
           <button
@@ -227,7 +247,7 @@ export default function WorkflowEditorPage() {
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-700 sm:px-3"
           >
             <History className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">History</span>
+            <span className="hidden 2xl:inline">History</span>
           </button>
 
           <button
@@ -239,7 +259,7 @@ export default function WorkflowEditorPage() {
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-emerald-300 hover:bg-neutral-700 sm:px-3"
           >
             <Bot className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Agent</span>
+            <span className="hidden 2xl:inline">Agent</span>
           </button>
 
           <button
@@ -251,13 +271,21 @@ export default function WorkflowEditorPage() {
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-sky-300 hover:bg-neutral-700 sm:px-3"
           >
             <Monitor className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Desktop VM</span>
+            <span className="hidden 2xl:inline">Desktop VM</span>
           </button>
 
           <button
             type="button"
+            disabled={isDirty || saving || issues.length > 0}
+            title={
+              issues.length
+                ? "Review workflow issues before running"
+                : isDirty
+                  ? "Save changes before running"
+                  : "Run the saved workflow"
+            }
             onClick={() => setShowDryRunModal(true)}
-            className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-emerald-400 hover:bg-neutral-700 sm:px-3"
+            className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-emerald-400 hover:bg-neutral-700 disabled:opacity-40 sm:px-3"
           >
             <Play className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Test Run</span>
@@ -281,6 +309,46 @@ export default function WorkflowEditorPage() {
         </div>
       </div>
 
+      <div
+        id="workflow-issues"
+        tabIndex={-1}
+        className="shrink-0 focus-visible:outline-2 focus-visible:outline-amber-400"
+      >
+        {saveError && (
+          <p
+            role="alert"
+            className="bg-rose-500/10 px-5 py-3 text-sm text-rose-300"
+          >
+            {saveError}
+          </p>
+        )}
+        {showIssues && issues.length > 0 && (
+          <div className="max-h-40 overflow-y-auto border-b border-amber-500/20 bg-amber-500/5 px-5 py-3 text-xs">
+            <p className="mb-2 font-semibold text-amber-200">
+              Review before running · select an issue to open its node
+            </p>
+            <ul className="space-y-1">
+              {issues.map((issue, i) => (
+                <li key={i}>
+                  <button
+                    type="button"
+                    className="rounded px-1 py-1 text-left text-amber-100/80 hover:bg-amber-500/10 focus-visible:outline-2 focus-visible:outline-amber-300"
+                    onClick={() => {
+                      const node = workflow.nodes.find(
+                        (n) => n.id === issue.nodeId,
+                      );
+                      if (node) setSelectedNode(node);
+                    }}
+                  >
+                    {issue.message}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+
       {/* Main Workspace (Canvas + Properties Panel) */}
       <div className="relative flex flex-1 overflow-hidden">
         <div className="flex-1">
@@ -294,6 +362,7 @@ export default function WorkflowEditorPage() {
 
         {/* Right Properties Panel */}
         <WorkflowPropertiesPanel
+          key={selectedNode?.id}
           node={selectedNode}
           allNodes={workflow.nodes}
           onUpdateNode={handleUpdateNode}
@@ -307,9 +376,14 @@ export default function WorkflowEditorPage() {
         open={showTomlDrawer}
         initialToml={currentToml}
         onApplyToml={(_, parsed) => {
+          if (parsed.id !== workflow.id)
+            throw new Error(
+              "Workflow ID must match the open editor. Create a new workflow to use another ID.",
+            );
           setWorkflow(parsed);
           setCurrentToml(toToml(parsed));
           setIsDirty(true);
+          setSelectedNode(null);
         }}
         onClose={() => setShowTomlDrawer(false)}
       />
@@ -324,6 +398,9 @@ export default function WorkflowEditorPage() {
       <WorkflowDryRunModal
         open={showDryRunModal}
         workflowId={workflow.id}
+        triggerConnector={
+          workflow.nodes.find((n) => n.type === "trigger")?.connector
+        }
         onClose={() => setShowDryRunModal(false)}
       />
 

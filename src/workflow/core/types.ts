@@ -35,8 +35,8 @@ export interface ConditionNode extends BaseNode {
 
 export interface LLMNode extends BaseNode {
   type: "llm";
-  provider?:
-    "openai" | "anthropic" | "gemini" | "openrouter" | "ollama" | string;
+  /** Registry provider ID, or "default" for the app default. */
+  provider?: string;
   model?: string;
   prompt: string;
   system_prompt?: string;
@@ -45,10 +45,24 @@ export interface LLMNode extends BaseNode {
   output_schema?: Record<string, unknown>;
 }
 
+export interface WorkspaceNode extends BaseNode {
+  type: "workspace";
+  workspace_id: string;
+  repository: string;
+  base_branch?: string;
+}
+
+export interface WorktreeNode extends BaseNode {
+  type: "worktree";
+  workspace_from: string;
+}
+
 export interface AgentNode extends BaseNode {
+  workspace_from?: string;
+  llm_provider?: string;
+  model?: string;
   type: "agent";
   provider?: "codex" | "agy" | "claude-code" | "gemini" | "opencode" | string;
-  workspace?: "worktree" | "current" | string;
   computer_use?: "none" | "container" | string;
   prompt: string;
   system_prompt?: string;
@@ -68,6 +82,7 @@ export interface SubflowNode extends BaseNode {
 }
 
 export interface ActionNode extends BaseNode {
+  workspace_from?: string;
   type: "action";
   connector: string;
   action: string;
@@ -105,6 +120,8 @@ export interface LoopNode extends BaseNode {
   over: string;
   as: string;
   max_iterations?: number;
+  /** Ordered node IDs executed once per item. */
+  body: string[];
 }
 
 export interface EndNode extends BaseNode {
@@ -115,11 +132,14 @@ export interface EndNode extends BaseNode {
 
 export interface ParallelNode extends BaseNode {
   type: "parallel";
+  /** Each branch is an ordered list of node IDs executed concurrently. */
   branches: string[][];
   join?: "all" | "any";
 }
 
 export type WorkflowNode =
+  | WorkspaceNode
+  | WorktreeNode
   | TriggerNode
   | ConditionNode
   | AgentNode

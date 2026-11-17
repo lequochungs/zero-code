@@ -1,11 +1,11 @@
 use axum::{
     body::Body,
     extract::{Path as AxumPath, Query, State},
-    http::{StatusCode, header},
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
@@ -294,9 +294,7 @@ pub async fn get_fs_dirs(Query(q): Query<FsDirsQuery>) -> Response {
             .into_response();
     };
 
-    let parent = resolved
-        .parent()
-        .map(|p| p.to_string_lossy().to_string());
+    let parent = resolved.parent().map(|p| p.to_string_lossy().to_string());
 
     let mut entries = Vec::new();
     if let Ok(rd) = fs::read_dir(&resolved) {
@@ -377,9 +375,7 @@ pub async fn add_workspace(
             Json(serde_json::json!({ "workspace": workspace, "created": created })),
         )
             .into_response(),
-        Err((status, msg)) => {
-            (status, Json(serde_json::json!({ "error": msg }))).into_response()
-        }
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
 
@@ -407,14 +403,9 @@ pub async fn patch_workspace(
     AxumPath(id): AxumPath<String>,
     Json(body): Json<RenameBody>,
 ) -> Response {
-    match state
-        .workspaces
-        .rename(&id, &body.name.unwrap_or_default())
-    {
+    match state.workspaces.rename(&id, &body.name.unwrap_or_default()) {
         Ok(ws) => Json(serde_json::json!({ "workspace": ws })).into_response(),
-        Err((status, msg)) => {
-            (status, Json(serde_json::json!({ "error": msg }))).into_response()
-        }
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
 

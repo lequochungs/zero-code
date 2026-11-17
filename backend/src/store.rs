@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
     path::Path,
@@ -358,6 +358,34 @@ impl WorkflowStore {
         }))
     }
 
+    pub fn get_workflow_at_version(
+        &self,
+        id: &str,
+        workflow_version: i64,
+    ) -> Option<serde_json::Value> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT w.enabled, v.toml_content
+                 FROM workflows w
+                 JOIN workflow_versions v ON w.id = v.workflow_id
+                 WHERE w.id = ?1 AND v.version = ?2
+                 LIMIT 1",
+                params![id, workflow_version],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        let (enabled, toml_content) = row?;
+        let workflow = parse_workflow_toml(&toml_content).ok()?;
+        Some(serde_json::json!({
+            "workflow": workflow,
+            "toml": toml_content,
+            "version": workflow_version,
+            "enabled": enabled == 1,
+        }))
+    }
+
     pub fn list_workflows(&self) -> Vec<WorkflowRecord> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
@@ -454,9 +482,14 @@ impl WorkflowStore {
         trigger_payload: &serde_json::Value,
         item_key: Option<&str>,
     ) -> String {
-        let run_id = format!("run_{}_{}", now_ms(), &uuid::Uuid::new_v4().to_string()[..6]);
+        let run_id = format!(
+            "run_{}_{}",
+            now_ms(),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        );
         let now = now_ms();
-        let payload_str = serde_json::to_string(trigger_payload).unwrap_or_else(|_| "{}".to_string());
+        let payload_str =
+            serde_json::to_string(trigger_payload).unwrap_or_else(|_| "{}".to_string());
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
             "INSERT INTO runs (id, workflow_id, workflow_version, status, item_key, triggered_by, trigger_payload, started_at)
@@ -464,6 +497,31 @@ impl WorkflowStore {
             params![run_id, workflow_id, workflow_version, item_key, triggered_by, payload_str, now],
         );
         run_id
+    }
+
+    /// An immediate transaction serializes claims across processes and workflows, including paused runs.
+    pub fn create_claimed_run(
+        &self,
+        workflow_id: &str,
+        version: i64,
+        by: &str,
+        payload: &serde_json::Value,
+        item_key: Option<&str>,
+    ) -> Result<String, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        if let Some(key) = item_key {
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE item_key=?1 AND status IN ('running','waiting'))",params![key], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if exists {
+                return Err("This item already has an active workflow run".into());
+            }
+        }
+        let id = format!("run_{}", uuid::Uuid::new_v4());
+        tx.execute("INSERT INTO runs (id,workflow_id,workflow_version,status,item_key,triggered_by,trigger_payload,started_at) VALUES (?1,?2,?3,'running',?4,?5,?6,?7)",params![id,workflow_id,version,item_key,by,payload.to_string(),now_ms()]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(id)
     }
 
     pub fn update_run_status(&self, run_id: &str, status: &str, error: Option<&str>) {
@@ -553,7 +611,7 @@ impl WorkflowStore {
         output: Option<&serde_json::Value>,
     ) -> i64 {
         let now = now_ms();
-        let finished_at = if matches!(status, "succeeded" | "failed" | "skipped") {
+        let finished_at = if matches!(status, "succeeded" | "failed" | "skipped" | "cancelled") {
             Some(now)
         } else {
             None
@@ -577,7 +635,7 @@ impl WorkflowStore {
         error: Option<&str>,
     ) {
         let now = now_ms();
-        let finished_at = if matches!(status, "succeeded" | "failed" | "skipped") {
+        let finished_at = if matches!(status, "succeeded" | "failed" | "skipped" | "cancelled") {
             Some(now)
         } else {
             None
@@ -624,8 +682,21 @@ impl WorkflowStore {
         .collect()
     }
 
+    pub fn finish_running_steps(&self, run_id: &str, status: &str, error: Option<&str>) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "UPDATE run_steps SET status = ?1, error = COALESCE(?2, error), finished_at = ?3
+             WHERE run_id = ?4 AND status = 'running'",
+            params![status, error, now_ms(), run_id],
+        );
+    }
+
     pub fn create_gate(&self, run_id: &str, node_id: &str, prompt: &str, channel: &str) -> String {
-        let gate_id = format!("gate_{}_{}", now_ms(), &uuid::Uuid::new_v4().to_string()[..6]);
+        let gate_id = format!(
+            "gate_{}_{}",
+            now_ms(),
+            &uuid::Uuid::new_v4().to_string()[..6]
+        );
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
             "INSERT INTO gates (id, run_id, node_id, status, prompt, channel) VALUES (?1, ?2, ?3, 'waiting', ?4, ?5)",
@@ -798,7 +869,10 @@ impl WorkflowStore {
         .flatten()
     }
 
-    pub fn list_conversations_for_workspace(&self, workspace_id: &str) -> Vec<ChatConversationRecord> {
+    pub fn list_conversations_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> Vec<ChatConversationRecord> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
@@ -837,6 +911,8 @@ impl WorkflowStore {
     ) {
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
+        // Message IDs from adapters/turn buffers are only unique within a chat.
+        let id = format!("{conversation_id}:{id}");
         let _ = conn.execute(
             "INSERT INTO chat_messages (id, conversation_id, kind, text, metadata, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -899,7 +975,10 @@ impl WorkflowStore {
 
     pub fn delete_conversation(&self, id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute("DELETE FROM chat_messages WHERE conversation_id = ?1", params![id]);
+        let _ = conn.execute(
+            "DELETE FROM chat_messages WHERE conversation_id = ?1",
+            params![id],
+        );
         let affected = conn
             .execute("DELETE FROM chat_conversations WHERE id = ?1", params![id])
             .unwrap_or(0);
@@ -966,7 +1045,9 @@ mod chat_store_tests {
     fn keeps_transcript_order_and_resets_stale_running_status() {
         let path = temp_db("msgs");
         let store = WorkflowStore::open(&path);
-        store.upsert_conversation("s", "w", "t", "codex", None, None, None, None, None, "running");
+        store.upsert_conversation(
+            "s", "w", "t", "codex", None, None, None, None, None, "running",
+        );
         store.add_chat_message("a", "s", "user", "hi", None);
         store.add_chat_message("b", "s", "agent", "hello", None);
 
@@ -988,6 +1069,24 @@ mod chat_store_tests {
     }
 
     #[test]
+    fn message_ids_are_scoped_to_their_conversation() {
+        let path = temp_db("message-isolation");
+        let store = WorkflowStore::open(&path);
+        for id in ["a", "b"] {
+            store.upsert_conversation(id, "w", "", "codex", None, None, None, None, None, "idle");
+        }
+        store.add_chat_message("m0", "a", "agent", "A answer", None);
+        store.add_chat_message("m0", "b", "agent", "B answer", None);
+        store.add_chat_message("m0", "b", "agent", "B updated", None);
+        assert_eq!(store.get_chat_messages("a")[0].text, "A answer");
+        let b = store.get_chat_messages("b");
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].text, "B updated");
+        drop(store);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn a_conversation_is_unnamed_until_its_first_user_turn() {
         let path = temp_db("unnamed");
         let store = WorkflowStore::open(&path);
@@ -1001,5 +1100,49 @@ mod chat_store_tests {
         assert!(!store.conversation_is_unnamed("s"));
 
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod workflow_claim_tests {
+    use super::*;
+    #[test]
+    fn active_and_paused_items_cannot_be_claimed_twice() {
+        let path = std::env::temp_dir().join(format!("zc-claim-{}.db", uuid::Uuid::new_v4()));
+        let store = WorkflowStore::open(&path);
+        store
+            .save_workflow(
+                "id = 'fixture'\nname = 'Fixture'\nenabled = true\n",
+                None,
+                None,
+            )
+            .unwrap();
+        let payload = serde_json::json!({});
+        let id = store
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .unwrap();
+        assert!(store
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .is_err());
+        store
+            .save_workflow(
+                "id = 'fixture-copy'\nname = 'Fixture copy'\nenabled = true\n",
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(store
+            .create_claimed_run("fixture-copy", 1, "test", &payload, Some("repo#7"))
+            .is_err());
+        store.update_run_status(&id, "waiting", None);
+        assert!(store
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .is_err());
+        store.update_run_status(&id, "succeeded", None);
+        assert!(store
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .is_ok());
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -114,7 +114,7 @@ export function ChatComposer({
           void addFiles(files);
         }}
         aria-busy={reading}
-        className="mx-auto w-full max-w-3xl"
+        className="@container/composer mx-auto w-full max-w-3xl"
       >
         <div
           className={cn(
@@ -214,7 +214,7 @@ export function ChatComposer({
             className="block max-h-[200px] min-h-[48px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-base leading-6 text-neutral-100 placeholder:text-neutral-600 focus:outline-none sm:text-sm"
           />
 
-          <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
+          <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-1.5 px-2 pb-2">
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
@@ -231,8 +231,7 @@ export function ChatComposer({
               )}
             </button>
 
-            {controls}
-            <span className="flex-1" />
+            <div className="flex min-w-0 items-center gap-1.5">{controls}</div>
             {showStop ? (
               <button
                 type="button"

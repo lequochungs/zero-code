@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { registeredProvider } from "../provider-registry.ts";
 import { homedir } from "node:os";
 import type {
   AgentConfigOption,
@@ -14,6 +16,7 @@ export interface AgentCatalog {
   configOptions: AgentConfigOption[];
   /** Model×effort pairs, so the UI knows which models have reasoning levels. */
   models: AgentModelOption[];
+  llmProvider?: string;
 }
 
 const cache = new Map<string, { at: number; catalog: AgentCatalog }>();
@@ -28,15 +31,18 @@ const inFlight = new Map<string, Promise<AgentCatalog>>();
  */
 export async function loadAgentConfigOptions(
   providerId: AgentProviderId | undefined,
+  llmProvider?: string,
 ): Promise<AgentCatalog> {
   const empty: AgentCatalog = { configOptions: [], models: [] };
-  const provider = resolveAcpProvider(providerId ?? "codex");
+  const provider = resolveAcpProvider(providerId ?? "codex", llmProvider);
   if (!provider) return empty;
 
-  const cached = cache.get(provider.id);
+  const selected = registeredProvider(llmProvider);
+  const cacheKey = `${provider.id}:${createHash("sha256").update(JSON.stringify(selected)).digest("hex")}`;
+  const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.at < TTL_MS) return cached.catalog;
 
-  const running = inFlight.get(provider.id);
+  const running = inFlight.get(cacheKey);
   if (running) return running;
 
   const job = (async () => {
@@ -49,20 +55,21 @@ export async function loadAgentConfigOptions(
         onPermission: async () => ({ outcome: "cancelled" as const }),
       });
       const catalog: AgentCatalog = {
+        llmProvider: selected?.id ?? "native",
         configOptions: client.configOptions,
         models: client.modelOptions,
       };
       if (catalog.configOptions.length > 0) {
-        cache.set(provider.id, { at: Date.now(), catalog });
+        cache.set(cacheKey, { at: Date.now(), catalog });
       }
       return catalog;
     } finally {
       client?.close();
     }
   })().finally(() => {
-    inFlight.delete(provider.id);
+    inFlight.delete(cacheKey);
   });
 
-  inFlight.set(provider.id, job);
+  inFlight.set(cacheKey, job);
   return job;
 }

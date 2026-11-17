@@ -23,4 +23,5 @@ futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 urlencoding = "2.1"
 unicode-normalization = "0.1"
+jsonata-core = { version = "2.2.14", default-features = false }
 agent-client-protocol = { version = "5.3.0", features = ["process"] }

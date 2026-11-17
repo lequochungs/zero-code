@@ -40,6 +40,47 @@ interface WorkflowCanvasProps {
   selectedNodeId?: string;
 }
 
+const COMPACT_STEP_SPACING = 220;
+const DETAILED_STEP_SPACING = 420;
+const DETAILED_NODE_WIDTH = 288;
+const DETAILED_NODE_GAP = 72;
+
+/**
+ * Older canvas versions placed nodes 220px apart in Detailed mode, while a
+ * detailed card is 288px wide. Normalize only collisions on the same row so
+ * existing custom layouts keep their coordinates.
+ */
+function normalizeDetailedPositions(
+  nodes: WorkflowNode[],
+): Array<{ x: number; y: number }> {
+  const positions = nodes.map((node, index) => ({
+    x: node.ui?.x ?? 80 + index * DETAILED_STEP_SPACING,
+    y: node.ui?.y ?? 160,
+  }));
+  const rows = new Map<number, number[]>();
+
+  positions.forEach((position, index) => {
+    const row = Math.round(position.y / 24) * 24;
+    rows.set(row, [...(rows.get(row) ?? []), index]);
+  });
+
+  const minAdvance = DETAILED_NODE_WIDTH + DETAILED_NODE_GAP;
+  for (const indexes of rows.values()) {
+    const ordered = [...indexes].sort(
+      (left, right) => positions[left].x - positions[right].x || left - right,
+    );
+    for (let i = 1; i < ordered.length; i += 1) {
+      const previous = positions[ordered[i - 1]];
+      const current = positions[ordered[i]];
+      if (current.x < previous.x + minAdvance) {
+        current.x = previous.x + minAdvance;
+      }
+    }
+  }
+
+  return positions;
+}
+
 function WorkflowCanvasInner({
   workflow,
   onChangeWorkflow,
@@ -52,16 +93,16 @@ function WorkflowCanvasInner({
 
   // Convert workflow nodes to ReactFlow nodes
   const initialNodes: Node[] = useMemo(() => {
+    const detailedPositions = normalizeDetailedPositions(workflow.nodes || []);
+
     return (workflow.nodes || []).map((node, index) => {
-      // In compact mode, compact horizontal spacing (~200px)
-      const stepSpacing = isCompact ? 200 : 320;
-      const defaultX = 80 + index * stepSpacing;
+      // Compact mode is a generated overview. Use one horizontal rhythm so
+      // nodes with explicit canvas coordinates cannot grow into each other.
+      const defaultX = 80 + index * COMPACT_STEP_SPACING;
       const defaultY = 160;
-      const x =
-        node.ui?.x && node.ui.x !== 100 && node.ui.x !== 80
-          ? node.ui.x
-          : defaultX;
-      const y = node.ui?.y ?? defaultY;
+      const detailedPosition = detailedPositions[index];
+      const x = isCompact ? defaultX : detailedPosition.x;
+      const y = isCompact ? defaultY : detailedPosition.y;
 
       return {
         id: node.id,
@@ -183,6 +224,11 @@ function WorkflowCanvasInner({
         from: connection.source,
         to: connection.target,
         sourceHandle: connection.sourceHandle || undefined,
+        when:
+          workflow.nodes.find((n) => n.id === connection.source)?.type ===
+          "condition"
+            ? connection.sourceHandle || undefined
+            : undefined,
         targetHandle: connection.targetHandle || undefined,
       };
       setEdges((eds) =>
@@ -199,16 +245,39 @@ function WorkflowCanvasInner({
   // Add new node from palette
   const addNode = (type: WorkflowNode["type"]) => {
     const id = `${type}_${Date.now().toString(36).slice(-4)}`;
-    const stepSpacing = isCompact ? 200 : 320;
+    const stepSpacing = isCompact
+      ? COMPACT_STEP_SPACING
+      : DETAILED_STEP_SPACING;
     const lastNode = workflow.nodes[workflow.nodes.length - 1];
-    const newX = lastNode?.ui?.x
-      ? lastNode.ui.x + stepSpacing
-      : 80 + workflow.nodes.length * stepSpacing;
-    const newY = lastNode?.ui?.y ?? 160;
+    const newX = isCompact
+      ? 80 + workflow.nodes.length * stepSpacing
+      : lastNode?.ui?.x
+        ? lastNode.ui.x + stepSpacing
+        : 80 + workflow.nodes.length * stepSpacing;
+    const newY = isCompact ? 160 : (lastNode?.ui?.y ?? 160);
 
     let newNode: WorkflowNode;
 
     switch (type) {
+      case "workspace":
+        newNode = {
+          id,
+          type,
+          workspace_id: "",
+          repository: "{{ trigger.data.repository.full_name }}",
+          base_branch: "main",
+          ui: { x: newX, y: newY },
+        };
+        break;
+      case "worktree":
+        newNode = {
+          id,
+          type,
+          workspace_from:
+            workflow.nodes.find((n) => n.type === "workspace")?.id || "",
+          ui: { x: newX, y: newY },
+        };
+        break;
       case "wait":
         newNode = {
           id,
@@ -224,6 +293,7 @@ function WorkflowCanvasInner({
           over: "trigger.data.items",
           as: "item",
           max_iterations: 50,
+          body: [],
           ui: { x: newX, y: newY },
         };
         break;
@@ -240,7 +310,7 @@ function WorkflowCanvasInner({
         newNode = {
           id,
           type: "parallel",
-          branches: [["branch_1"], ["branch_2"]],
+          branches: [[], []],
           join: "all",
           ui: { x: newX, y: newY },
         };
@@ -286,8 +356,7 @@ function WorkflowCanvasInner({
         newNode = {
           id,
           type: "llm",
-          provider: "openai",
-          model: "gpt-4o-mini",
+          provider: "default",
           prompt:
             "Tổng hợp thông tin sau thành 3 ý chính:\n{{ trigger.data.text }}",
           system_prompt: "Bạn là biên tập viên tin tức súc tích, khách quan.",
@@ -299,7 +368,6 @@ function WorkflowCanvasInner({
           id,
           type: "agent",
           provider: "codex",
-          workspace: "worktree",
           prompt: "Analyze the issue and fix the codebase...",
           ui: { x: newX, y: newY },
         };
@@ -366,6 +434,35 @@ function WorkflowCanvasInner({
       let newNode: WorkflowNode;
 
       switch (type) {
+        case "workspace":
+          newNode = {
+            id,
+            type,
+            workspace_id: "",
+            repository: "{{ trigger.data.repository.full_name }}",
+            base_branch: "main",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "worktree":
+          newNode = {
+            id,
+            type,
+            workspace_from:
+              workflow.nodes.find((n) => n.type === "workspace")?.id || "",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+        case "llm":
+          newNode = {
+            id,
+            type,
+            provider: "default",
+            prompt: "Summarize {{ trigger.data }}",
+            ui: { x: Math.round(position.x), y: Math.round(position.y) },
+          };
+          break;
+
         case "const":
           newNode = {
             id,
@@ -405,7 +502,6 @@ function WorkflowCanvasInner({
             id,
             type: "agent",
             provider: "codex",
-            workspace: "worktree",
             prompt: "Analyze the issue and fix the codebase...",
             ui: { x: Math.round(position.x), y: Math.round(position.y) },
           };
@@ -443,6 +539,7 @@ function WorkflowCanvasInner({
             over: "trigger.data.items",
             as: "item",
             max_iterations: 50,
+            body: [],
             ui: { x: Math.round(position.x), y: Math.round(position.y) },
           };
           break;
@@ -459,7 +556,7 @@ function WorkflowCanvasInner({
           newNode = {
             id,
             type: "parallel",
-            branches: [["branch_1"], ["branch_2"]],
+            branches: [[], []],
             join: "all",
             ui: { x: Math.round(position.x), y: Math.round(position.y) },
           };
@@ -491,13 +588,13 @@ function WorkflowCanvasInner({
   );
 
   const handleFitView = () => {
-    fitView({ padding: 0.25, duration: 400 });
+    fitView({ padding: 0.2, duration: 400, minZoom: 0.1 });
   };
 
   return (
     <div className="relative h-full w-full bg-[#0a0a0c]">
       {/* Clean n8n-Style Control Dock */}
-      <div className="absolute left-6 top-4 z-20 flex items-center gap-2 rounded-2xl border border-neutral-800/90 bg-neutral-900/95 p-1.5 shadow-2xl backdrop-blur-xl">
+      <div className="absolute left-4 top-4 z-20 flex max-w-[calc(100%-2rem)] flex-wrap items-center gap-2 rounded-2xl border border-neutral-800/90 bg-neutral-900/95 p-1.5 shadow-2xl backdrop-blur-xl">
         {/* Prominent Add Node Button */}
         <button
           type="button"
@@ -509,6 +606,33 @@ function WorkflowCanvasInner({
           <span>Add Node</span>
         </button>
 
+        <label htmlFor="canvas-node-select" className="sr-only">
+          Select workflow node
+        </label>
+        <select
+          id="canvas-node-select"
+          value={selectedNodeId || ""}
+          onChange={(e) => {
+            const found = workflow.nodes.find((n) => n.id === e.target.value);
+            onSelectNode(found || null);
+            if (found)
+              void fitView({
+                nodes: [{ id: found.id }],
+                duration: 300,
+                maxZoom: 1,
+                minZoom: 0.5,
+                padding: 0.6,
+              });
+          }}
+          className="w-36 rounded-lg border border-neutral-700 bg-neutral-900 px-2 py-1.5 text-xs text-neutral-200 focus-visible:outline-2 focus-visible:outline-sky-500"
+        >
+          <option value="">Select node ({workflow.nodes.length})</option>
+          {workflow.nodes.map((n) => (
+            <option key={n.id} value={n.id}>
+              {n.name || n.id} · {n.type}
+            </option>
+          ))}
+        </select>
         <div className="h-5 w-px bg-neutral-800 my-auto" />
 
         {/* Quick-add top 3 common nodes */}
@@ -595,7 +719,10 @@ function WorkflowCanvasInner({
       <NodeCatalogDrawer
         open={showCatalog}
         onClose={() => setShowCatalog(false)}
-        onSelectType={(type) => addNode(type)}
+        onSelectType={(type) => {
+          addNode(type);
+          setShowCatalog(false);
+        }}
       />
 
       {/* Modern ReactFlow Canvas */}
@@ -618,6 +745,8 @@ function WorkflowCanvasInner({
         onDragOver={onDragOver}
         onDrop={onDrop}
         fitView
+        minZoom={0.1}
+        fitViewOptions={{ minZoom: 0.1, padding: 0.2 }}
       >
         <Background
           variant={BackgroundVariant.Dots}

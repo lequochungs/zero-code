@@ -1,12 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Check,
-  ChevronDown,
-  Cpu,
-  Loader2,
-  Search,
-  ShieldCheck,
-} from "lucide-react";
+import { Check, ChevronDown, Cpu, Loader2, Search } from "lucide-react";
 import type {
   AgentConfigOption,
   AgentModelOption,
@@ -24,6 +17,10 @@ export interface SessionSettingsProps {
   loading?: boolean;
   /** Active provider id (e.g. "codex", "agy"). */
   provider?: string;
+  modelChoices?: { value: string; name: string; description?: string }[];
+  modelSelection?: string;
+  modelLabel?: string;
+  onSelectModel?: (value: string) => string | undefined;
   onChange: (configId: string, value: string) => void;
   /** Forget a value the new model no longer supports. */
   onClear: (configId: string) => void;
@@ -141,6 +138,10 @@ export function SessionSettings({
   models: catalog = [],
   loading = false,
   provider,
+  modelChoices,
+  modelSelection,
+  modelLabel,
+  onSelectModel,
   onChange,
   onClear,
 }: SessionSettingsProps) {
@@ -154,11 +155,15 @@ export function SessionSettings({
   const modelOption = options.find(isModel);
   const effortOption = options.find(isEffort);
   const modeOption = options.find(isMode);
-  const models = modelOption?.options ?? [];
+  const models = modelChoices ?? modelOption?.options ?? [];
   const currentModel = modelOption ? selected(modelOption, config) : "";
+  const pickerModel = modelSelection ?? currentModel;
   const currentEffort = effortOption ? selected(effortOption, config) : "";
   const currentMode = modeOption ? selected(modeOption, config) : "";
-  const modeLabel = labelFor(modeOption, config);
+  // AGY starts with --dangerously-skip-permissions. Its ACP catalogue still
+  // says "Default", even though permission checks are disabled process-wide.
+  const agyTurbo = provider === "agy";
+  const modeLabel = agyTurbo ? "Turbo" : labelFor(modeOption, config);
   const modeDescription =
     modeOption?.options.find((choice) => choice.value === currentMode)
       ?.description ??
@@ -182,16 +187,16 @@ export function SessionSettings({
 
   // Keep the latest values reachable when the panel opens, without making the
   // open effect re-run on every streamed config update.
-  const latest = useRef({ models, currentModel });
-  latest.current = { models, currentModel };
+  const latest = useRef({ models, currentModel: pickerModel });
+  latest.current = { models, currentModel: pickerModel };
 
   const needle = query.trim().toLowerCase();
   const visible = needle
-    ? models.filter((choice) =>
-        `${choice.name} ${choice.value} ${choice.description ?? ""}`
-          .toLowerCase()
-          .includes(needle),
-      )
+    ? models.filter((choice) => {
+        const text =
+          `${choice.name} ${choice.value} ${choice.description ?? ""}`.toLowerCase();
+        return needle.split(/\s+/).every((term) => text.includes(term));
+      })
     : models;
 
   useEffect(() => {
@@ -237,9 +242,10 @@ export function SessionSettings({
   }, [open]);
 
   const pick = (value: string) => {
-    if (!modelOption) return;
-    onChange(modelOption.id, value);
-    const next = catalog.length > 0 ? effortsFor(catalog, value) : [];
+    const modelValue = onSelectModel ? onSelectModel(value) : value;
+    if (!modelValue || !modelOption) return;
+    onChange(modelOption.id, modelValue);
+    const next = catalog.length > 0 ? effortsFor(catalog, modelValue) : [];
     if (catalog.length === 0) return;
     if (next.length === 0) {
       // Fixed-level model: drop the stale effort instead of sending it.
@@ -273,7 +279,7 @@ export function SessionSettings({
     }
   };
 
-  if (!modelOption && !effortOption && !modeOption) {
+  if (!models.length && !modelOption && !effortOption && !modeOption) {
     // Nothing to pick yet: show that we are looking, else stay invisible.
     if (!loading) return null;
     return (
@@ -287,41 +293,26 @@ export function SessionSettings({
     );
   }
 
-  const modelName = labelFor(modelOption, config);
+  const modelName = modelLabel ?? labelFor(modelOption, config);
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative min-w-0 max-w-52 flex-1">
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={`Agent settings: ${modelName}${currentEffortName ? `, ${currentEffortName} reasoning` : ""}${modeLabel ? `, ${modeLabel} permissions` : ""}`}
-        title="Choose the model, reasoning effort, and permissions"
-        className="flex cursor-pointer items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700 hover:text-neutral-100 lg:max-w-[10rem] lg:px-2 xl:max-w-[17rem]"
+        title={`${modelName} · ${[currentEffortName, modeLabel].filter(Boolean).join(" · ")}`}
+        className="flex h-7 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md border border-neutral-800 bg-neutral-900/60 px-2 text-[11px] text-neutral-300 hover:border-neutral-700 hover:text-neutral-100 focus-visible:outline-2 focus-visible:outline-emerald-400"
       >
-        <Cpu className="h-3.5 w-3.5 shrink-0 text-neutral-400" aria-hidden />
-        <span className="min-w-0 max-w-28 truncate sm:max-w-40">
+        <Cpu
+          className="hidden h-3.5 w-3.5 shrink-0 text-neutral-400 @[24rem]/composer:block"
+          aria-hidden
+        />
+        <span className="min-w-0 flex-1 truncate text-left">
           {modelName || modeLabel || "Settings"}
         </span>
-        {currentEffortName ? (
-          <span className="hidden shrink-0 text-[10px] text-neutral-500 sm:inline">
-            · {currentEffortName}
-          </span>
-        ) : null}
-        {modeLabel ? (
-          <span
-            className={cn(
-              "hidden shrink-0 items-center gap-1 rounded px-1 py-0.5 text-[9px] font-medium tracking-wide uppercase sm:flex",
-              currentMode === "agent-full-access"
-                ? "bg-amber-500/15 text-amber-300"
-                : "bg-neutral-800 text-neutral-400",
-            )}
-          >
-            <ShieldCheck className="h-2.5 w-2.5" aria-hidden />
-            {modeLabel}
-          </span>
-        ) : null}
         <ChevronDown
           className={cn(
             "h-3 w-3 shrink-0 text-neutral-500 transition-transform",
@@ -337,7 +328,14 @@ export function SessionSettings({
           aria-label="Agent settings"
           className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[calc(100vw-5rem)] overflow-hidden rounded-xl border border-neutral-800 bg-neutral-950 shadow-2xl"
         >
-          {modeOption ? (
+          {agyTurbo ? (
+            <div className="border-b border-neutral-800/80 px-2.5 py-2">
+              <p className="text-[10px] font-semibold text-amber-300">Turbo</p>
+              <p className="mt-1.5 text-[10px] leading-snug text-neutral-500">
+                Tools run without approval prompts.
+              </p>
+            </div>
+          ) : modeOption ? (
             <div className="border-b border-neutral-800/80 px-2.5 py-2">
               <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-neutral-500 uppercase">
                 Permissions
@@ -377,7 +375,7 @@ export function SessionSettings({
             </div>
           ) : null}
 
-          {modelOption ? (
+          {models.length > 0 ? (
             <>
               <div className="flex items-center gap-1.5 border-b border-neutral-800/80 px-2.5 py-2">
                 <Search
@@ -392,7 +390,9 @@ export function SessionSettings({
                   aria-label="Search models"
                   placeholder="Search models"
                   spellCheck={false}
-                  className="min-w-0 flex-1 bg-transparent text-[11px] text-neutral-200 placeholder:text-neutral-600 focus:outline-none"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  className="min-w-0 flex-1 rounded bg-transparent text-[11px] text-neutral-200 placeholder:text-neutral-600 focus-visible:outline-2 focus-visible:outline-emerald-400"
                 />
               </div>
 
@@ -408,7 +408,7 @@ export function SessionSettings({
                   </p>
                 ) : (
                   visible.map((choice, index) => {
-                    const isCurrent = choice.value === currentModel;
+                    const isCurrent = choice.value === pickerModel;
                     return (
                       <button
                         key={choice.value}

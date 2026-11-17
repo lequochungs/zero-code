@@ -417,6 +417,7 @@ export function createWorkspaceHandler(options: WorkspaceHandlerOptions) {
       try {
         const catalog = await loadAgentConfigOptions(
           (url.searchParams.get("provider") ?? "codex") as AgentProviderId,
+          url.searchParams.get("llm_provider") ?? undefined,
         );
         send(200, catalog);
       } catch (error) {

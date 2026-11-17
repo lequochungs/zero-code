@@ -83,6 +83,8 @@ export interface ChatSession {
   activity: string | null;
   sessionId: string | null;
   entries: ChatEntry[];
+  /** Outgoing text awaiting an optional ACP user-message echo. */
+  pendingUserEchoes: string[];
   permissions: AgentPermissionRequestMessage[];
   /** Settings the agent exposes for this thread (model, reasoning effort…). */
   configOptions: AgentConfigOption[];
@@ -91,12 +93,13 @@ export interface ChatSession {
   /** Current selection by option id; sent with the start and on change. */
   config: Record<string, string>;
   configStatus: "idle" | "loading" | "ready";
+  configError?: string;
   /**
    * Which provider produced `configOptions`/`models`. Every agent advertises
    * its own model ids and option ids (`reasoning_effort` vs `thought_level`),
    * so the picker must never show one agent's catalogue under another.
    */
-  catalogProvider: AgentProviderId | null;
+  catalogProvider: string | null;
   /** Conversations the agent already stores for this workspace. */
   history: AgentSessionSummary[];
   historyStatus: "idle" | "loading" | "ready" | "error";
@@ -130,6 +133,7 @@ function emptySession(
     activity: null,
     sessionId: null,
     entries: [],
+    pendingUserEchoes: [],
     permissions: [],
     configOptions: [],
     models: [],
@@ -262,12 +266,21 @@ function seedConfig(
   options: AgentConfigOption[],
   existing: Record<string, string>,
 ): Record<string, string> {
-  const next: Record<string, string> = {};
+  const next: Record<string, string> = existing.__llm_provider
+    ? { __llm_provider: existing.__llm_provider }
+    : {};
   for (const option of options) {
     if (option.type !== "select") continue;
     const kept = existing[option.id];
-    if (kept && option.options.some((choice) => choice.value === kept)) {
-      next[option.id] = kept;
+    const choice = option.options.find(
+      (choice) =>
+        choice.value === kept ||
+        (option.category === "model" &&
+          kept &&
+          (choice.name === kept || choice.name === existing.__model_name)),
+    );
+    if (kept && choice) {
+      next[option.id] = choice.value;
     } else if (typeof option.currentValue === "string") {
       next[option.id] = option.currentValue;
     }
@@ -612,6 +625,15 @@ function upsertTool(
   return [...entries.slice(0, index), next, ...entries.slice(index + 1)];
 }
 
+function interruptTools(entries: ChatEntry[]): ChatEntry[] {
+  return entries.map((entry) =>
+    entry.kind === "tool" &&
+    (entry.status === "pending" || entry.status === "in_progress")
+      ? { ...entry, status: "failed", endedAt: Date.now() }
+      : entry,
+  );
+}
+
 function applyMessage(
   session: ChatSession,
   message: AgentServerMessage,
@@ -631,7 +653,7 @@ function applyMessage(
           message.configOptions.map((option) => option.id),
         );
         for (const id of Object.keys(nextConfig)) {
-          if (!offered.has(id)) delete nextConfig[id];
+          if (!id.startsWith("__") && !offered.has(id)) delete nextConfig[id];
         }
       }
       return {
@@ -640,7 +662,7 @@ function applyMessage(
         models: message.models?.length ? message.models : session.models,
         config: nextConfig,
         configStatus: "ready",
-        catalogProvider: session.provider,
+        catalogProvider: `${session.provider}:${session.config.__llm_provider ?? "default"}`,
       };
     }
 
@@ -690,6 +712,25 @@ function applyMessage(
         case "user_message_chunk": {
           const text = update.content?.text;
           if (!text) return session;
+          const echoIndex = session.pendingUserEchoes.findIndex((pending) =>
+            pending.startsWith(text),
+          );
+          if (echoIndex >= 0) {
+            const remaining = session.pendingUserEchoes[echoIndex].slice(
+              text.length,
+            );
+            return {
+              ...session,
+              pendingUserEchoes: session.pendingUserEchoes.flatMap(
+                (pending, index) =>
+                  index !== echoIndex
+                    ? [pending]
+                    : remaining
+                      ? [remaining]
+                      : [],
+              ),
+            };
+          }
           return {
             ...session,
             entries: [...session.entries, { id: newId(), kind: "user", text }],
@@ -712,7 +753,12 @@ function applyMessage(
     case "permission_request":
       return {
         ...session,
-        permissions: [...session.permissions, message],
+        permissions: [
+          ...session.permissions.filter(
+            (request) => request.requestId !== message.requestId,
+          ),
+          message,
+        ],
       };
     case "sessions":
       return {
@@ -724,6 +770,12 @@ function applyMessage(
     case "done":
       return {
         ...session,
+        pendingUserEchoes: [],
+        entries:
+          message.stopReason === "cancelled"
+            ? interruptTools(session.entries)
+            : session.entries,
+        permissions: [],
         running: false,
         activity: null,
         // A turn the user stopped is not something to catch up on later.
@@ -734,13 +786,14 @@ function applyMessage(
       if (session.resuming) rememberSession(session.workspaceId, null);
       return {
         ...session,
+        pendingUserEchoes: [],
         running: false,
         activity: null,
         resuming: null,
         // Reopening a thread can fail too; that is not a new answer to read.
         completedAt: session.resuming ? null : Date.now(),
         entries: [
-          ...session.entries,
+          ...interruptTools(session.entries),
           { id: newId(), kind: "error", text: message.message },
         ],
       };
@@ -787,6 +840,12 @@ interface ChatStore {
   /** Fetch the agent's settings once, so the picker works before turn one. */
   loadConfig: (key: string, provider: AgentProviderId) => void;
   setConfig: (key: string, configId: string, value: string) => void;
+  selectProviderModel: (
+    key: string,
+    providerId: string,
+    modelId?: string,
+    modelName?: string,
+  ) => void;
   /** Forget a value the agent no longer offers (e.g. effort on a fixed model). */
   clearConfig: (key: string, configId: string) => void;
   /** Ask the agent which conversations it has stored for this workspace. */
@@ -897,6 +956,12 @@ export const useChatStore = create<ChatStore>((set, get) => {
           current.configOptions,
         ),
         models: parse<AgentModelOption[]>(conv?.models, current.models),
+        pendingUserEchoes: running
+          ? [
+              entries.filter((entry) => entry.kind === "user").at(-1)?.text ??
+                "",
+            ].filter(Boolean)
+          : [],
         catalogProvider:
           conv?.config_options && current.catalogProvider === null
             ? ((conv.provider as AgentProviderId | undefined) ?? null)
@@ -980,15 +1045,18 @@ export const useChatStore = create<ChatStore>((set, get) => {
       if (!first) {
         const session = get().sessions[key];
         if (session?.sessionId) {
-          send(key, {
-            type: "resume",
-            workspaceId: session.workspaceId,
-            sessionId: session.sessionId,
-            provider: session.provider,
-            ...(Object.keys(session.config).length > 0
-              ? { config: session.config }
-              : {}),
+          void hydrateFromStore(key, session.sessionId).then((config) => {
+            if (sockets.get(key) !== socket) return;
+            send(key, {
+              type: "resume",
+              workspaceId: session.workspaceId,
+              sessionId: session.sessionId!,
+              provider: session.provider,
+              ...(config ? { config } : {}),
+            });
+            flush(key);
           });
+          return;
         }
       }
       flush(key);
@@ -1290,11 +1358,33 @@ export const useChatStore = create<ChatStore>((set, get) => {
           provider,
           configOptions: [],
           models: [],
-          config: {},
+          config: session.config.__llm_provider
+            ? { __llm_provider: session.config.__llm_provider }
+            : {},
           configStatus: "idle",
+          configError: undefined,
           catalogProvider: null,
         };
       }),
+
+    selectProviderModel: (key, providerId, modelId, modelName) => {
+      const session = get().sessions[key];
+      if (!session || session.sessionId || session.running) return;
+      update(key, (current) => ({
+        ...current,
+        config: {
+          __llm_provider: providerId,
+          ...(modelId ? { model: modelId } : {}),
+          ...(modelName ? { __model_name: modelName } : {}),
+        },
+        configOptions: [],
+        models: [],
+        configStatus: "idle",
+        configError: undefined,
+        catalogProvider: null,
+      }));
+      get().loadConfig(key, session.provider);
+    },
 
     loadConfig: (key, provider) => {
       const session = get().sessions[key];
@@ -1302,12 +1392,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
       // Only trust a catalogue that belongs to this provider. Checking
       // `configOptions.length` alone kept the old agent's models when the
       // picker switched providers.
+      const catalogKey = `${provider}:${session.config.__llm_provider ?? "default"}`;
       const fresh =
-        session.catalogProvider === provider &&
+        session.catalogProvider === catalogKey &&
         session.configOptions.length > 0;
       if (fresh) return;
       if (
-        session.catalogProvider === provider &&
+        session.catalogProvider === catalogKey &&
         session.configStatus === "loading"
       ) {
         return;
@@ -1315,29 +1406,72 @@ export const useChatStore = create<ChatStore>((set, get) => {
       update(key, (current) => ({
         ...current,
         configStatus: "loading",
-        catalogProvider: provider,
+        configError: undefined,
+        catalogProvider: catalogKey,
       }));
-      void fetchAgentConfig(provider)
-        .then(({ configOptions, models }) => {
+      void fetchAgentConfig(
+        provider,
+        session.config.__llm_provider ??
+          (session.sessionId ? "native" : undefined),
+      )
+        .then(({ configOptions, models, llmProvider }) => {
           // The picker may have moved on while the probe was in flight; a
           // late answer must not relabel the newly selected provider.
-          if (get().sessions[key]?.provider !== provider) return;
+          if (
+            get().sessions[key]?.provider !== provider ||
+            get().sessions[key]?.catalogProvider !== catalogKey
+          )
+            return;
           if (configOptions.length === 0) {
-            update(key, (current) => ({ ...current, configStatus: "idle" }));
+            update(key, (current) => ({
+              ...current,
+              configStatus: "idle",
+              configError: "Cannot load models for this engine and provider.",
+            }));
             return;
           }
-          update(key, (current) => ({
-            ...current,
-            configOptions,
-            models: models ?? [],
-            config: seedConfig(configOptions, current.config),
-            configStatus: "ready",
-            catalogProvider: provider,
-          }));
+          update(key, (current) => {
+            const requested = current.config.model;
+            const modelOption = configOptions.find(
+              (o) => o.category === "model",
+            );
+            const supported =
+              !current.config.__model_name ||
+              modelOption?.options.some(
+                (choice) =>
+                  choice.value === requested ||
+                  choice.name === requested ||
+                  choice.name === current.config.__model_name,
+              );
+            return {
+              ...current,
+              configOptions,
+              models: models ?? [],
+              config: supported
+                ? {
+                    ...seedConfig(configOptions, current.config),
+                    ...(llmProvider ? { __llm_provider: llmProvider } : {}),
+                  }
+                : current.config,
+              configStatus: "ready",
+              configError: supported
+                ? undefined
+                : "This model is not available in this engine. Choose another model.",
+              catalogProvider: `${provider}:${llmProvider ?? session.config.__llm_provider ?? "default"}`,
+            };
+          });
         })
         .catch(() => {
-          if (get().sessions[key]?.provider !== provider) return;
-          update(key, (current) => ({ ...current, configStatus: "idle" }));
+          if (
+            get().sessions[key]?.provider !== provider ||
+            get().sessions[key]?.catalogProvider !== catalogKey
+          )
+            return;
+          update(key, (current) => ({
+            ...current,
+            configStatus: "idle",
+            configError: "Cannot load models. Select a model to retry.",
+          }));
         });
     },
 
@@ -1392,13 +1526,26 @@ export const useChatStore = create<ChatStore>((set, get) => {
 
     setConfig: (key, configId, value) => {
       const session = get().sessions[key];
-      if (!session) return;
+      if (!session || (configId === "__llm_provider" && session.sessionId))
+        return;
       update(key, (current) => ({
         ...current,
         config: { ...current.config, [configId]: value },
       }));
       // Before the first turn there is no agent process yet; the value rides
       // along with the start message instead.
+      if (configId === "__llm_provider") {
+        if (session.sessionId) return;
+        update(key, (current) => ({
+          ...current,
+          config: { __llm_provider: value },
+          configOptions: [],
+          models: [],
+          configStatus: "idle",
+          catalogProvider: null,
+        }));
+        return;
+      }
       if (session.sessionId) send(key, { type: "config", configId, value });
     },
 
@@ -1406,13 +1553,21 @@ export const useChatStore = create<ChatStore>((set, get) => {
       const session = get().sessions[key];
       const text = prompt.trim();
       const files = attachments ?? session?.draftAttachments ?? [];
-      if (!session || (!text && files.length === 0) || session.running) return;
+      if (
+        !session ||
+        (!text && files.length === 0) ||
+        session.running ||
+        session.configStatus === "loading" ||
+        session.configError
+      )
+        return;
       update(key, (current) => ({
         ...current,
         draft: "",
         draftAttachments: [],
         running: true,
         activity: "Starting…",
+        pendingUserEchoes: [...current.pendingUserEchoes, text],
         completedAt: null,
         entries: [
           ...current.entries,
@@ -1456,6 +1611,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         draftAttachments: [],
         running: true,
         activity: "Working…",
+        pendingUserEchoes: [...current.pendingUserEchoes, trimmed],
         completedAt: null,
         entries: [
           ...current.entries,
@@ -1485,6 +1641,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         ...current,
         draft: "",
         draftAttachments: [],
+        pendingUserEchoes: [...current.pendingUserEchoes, trimmed],
         entries: [
           ...current.entries,
           {

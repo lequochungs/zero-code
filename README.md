@@ -16,9 +16,9 @@ proxies API and WebSocket requests to the running Rust service.
 
 ## Features
 
-- **Visual workflow canvas** — drag-and-drop editor supporting 13 node types:
+- **Visual workflow canvas** — drag-and-drop editor supporting 15 node types:
   triggers, conditions, actions, LLM invocations, ACP coding agents, human approval
-  gates, delays, loops, parallel branches, subflows, sandboxed JavaScript, constants,
+  gates, delays, loops, parallel branches, subflows, inline JavaScript/Bash, constants,
   and workflow outputs.
 - **TOML as source of truth** — every workflow serializes to a clean
   `zero-code/workflow@1` document that you can inspect, edit, diff, and version in git.
@@ -136,115 +136,169 @@ to `admin` / `admin` in development). Credentials are saved as scrypt hashes in
 ## Workflow format
 
 Workflows are declared as TOML documents adhering to `zero-code/workflow@1`.
-Below is an example workflow that triages a GitHub issue using an ACP agent,
-captures verification on the desktop VM, and waits for human approval before
-opening a pull request:
+Below is a compact workflow that exercises the data, loop, parallel, and Agent
+runtime. Replace the provider and model IDs with the values shown in
+**Settings → Providers**:
 
 ```toml
 schema = "zero-code/workflow@1"
-id = "issue-triage-and-fix"
-name = "Triage, Fix, and Verify with Agent"
+id = "runtime-example"
+name = "Loop, Fan Out, and Review"
 enabled = true
 
-[item]
-key = "github:{{ trigger.data.issue.number }}"
-concurrency = "skip"
-
 [limits]
-max_run_minutes = 45
-max_loops = 3
+max_run_minutes = 15
+max_loops = 100
 
 [[nodes]]
 id = "trigger"
 type = "trigger"
-connector = "github"
-event = "issues.opened"
-  [nodes.ui]
-  x = 100
-  y = 160
+connector = "manual"
+event = "run.manual"
 
 [[nodes]]
-id = "fix_issue"
+id = "seed"
+type = "const"
+  [nodes.values]
+  items = [1, 2, 3]
+
+[[nodes]]
+id = "loop"
+type = "loop"
+over = "nodes.seed.output.items"
+as = "item"
+max_iterations = 25
+body = ["double"]
+
+[[nodes]]
+id = "double"
+type = "code"
+language = "javascript"
+code = "return { doubled: item * 2 };"
+
+[[nodes]]
+id = "review"
 type = "agent"
 provider = "codex"
-worktree = true
-computer_use = "container"
-prompt = """
-Investigate and fix issue #{{ trigger.data.issue.number }}: {{ trigger.data.issue.title }}
-Description:
-{{ trigger.data.issue.body }}
-Verify the fix by running tests and checking UI output in the desktop environment.
-"""
-  [nodes.ui]
-  x = 400
-  y = 160
+llm_provider = "boltpixel"
+model = "replace-with-a-catalog-model"
+prompt = "Review these computed values: {{ nodes.loop.output.results_only }}"
 
 [[nodes]]
-id = "approve"
-type = "gate"
-prompt = "Approve pull request for issue #{{ trigger.data.issue.number }}?"
-timeout_hours = 24
-  [nodes.ui]
-  x = 700
-  y = 160
+id = "fan_out"
+type = "parallel"
+branches = [["wait_short"], ["summarize"]]
+join = "all"
 
 [[nodes]]
-id = "create_pr"
-type = "action"
-connector = "github"
-action = "create_pr"
-  [nodes.with]
-  title = "Fix: {{ trigger.data.issue.title }}"
-  head = "{{ nodes.fix_issue.output.branch }}"
-  base = "main"
-  body = "Closes #{{ trigger.data.issue.number }}\n\nImplemented and verified by ACP agent."
-  [nodes.ui]
-  x = 1000
-  y = 160
+id = "wait_short"
+type = "wait"
+duration = "500ms"
+
+[[nodes]]
+id = "summarize"
+type = "code"
+language = "javascript"
+code = "return { count: nodes.double.output ? 1 : 0 };"
 
 [[nodes]]
 id = "finish"
 type = "end"
-message = "Workflow completed successfully."
-  [nodes.ui]
-  x = 1300
-  y = 160
+  [nodes.output]
+  reviewed = "{{ nodes.review.output.text }}"
+  branches = "{{ nodes.fan_out.output.completed }}"
 
 [[edges]]
 from = "trigger"
-to = "fix_issue"
+to = "seed"
 
 [[edges]]
-from = "fix_issue"
-to = "approve"
+from = "seed"
+to = "loop"
 
 [[edges]]
-from = "approve"
-to = "create_pr"
-when = "nodes.approve.output.approved = true"
+from = "loop"
+to = "review"
 
 [[edges]]
-from = "create_pr"
+from = "review"
+to = "fan_out"
+
+[[edges]]
+from = "fan_out"
 to = "finish"
 ```
+
+`loop.body` and every `parallel.branches` entry are explicit ordered arrays of
+node IDs. Their execution paths are part of the graph for reachability and cycle
+validation. A loop exposes the current item as `{{ item }}` (or the selected `as`
+name) and `{{ loop.index }}`; a parallel branch receives an independent snapshot
+of the input context.
 
 ### Supported Node Types
 
 | Node Type   | Parameters and Key Fields                          | Purpose                                                                                 |
 | ----------- | -------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | `trigger`   | `connector`, `event`, `with`                       | Workflow trigger (`github`, `linear`, `telegram`, `cron`, `manual`)                     |
+| `workspace` | `workspace_id`, `repository`, `base_branch` | Resolve and verify a registered GitHub repository |
+| `worktree` | `workspace_from` | Create a fresh isolated branch and working directory |
 | `condition` | `expr`                                             | Evaluates boolean condition using JSONata expressions                                   |
 | `action`    | `connector`, `action`, `with`                      | Executes action in a connector (`http`, `shell`, `github`, `linear`, `telegram`, `cua`) |
-| `llm`       | `prompt`, `model`, `system_prompt`, `json_schema`  | Queries an LLM with optional structured JSON schema extraction                          |
-| `agent`     | `provider`, `prompt`, `worktree`, `computer_use`   | Runs an ACP coding agent with optional git worktree and desktop VM                      |
-| `gate`      | `prompt`, `timeout_hours`, `approvers`, `telegram` | Pauses execution for human approval in Inbox or via Telegram                            |
-| `wait`      | `seconds`                                          | Pauses execution for a specified duration                                               |
+| `llm`       | `provider`, `model`, `prompt`, `system_prompt`, `temperature`, `output_schema` | Calls an app-managed Chat Completions provider with optional structured output |
+| `agent`     | `provider`, `llm_provider`, `model`, `workspace_from`, `computer_use` | Runs an ACP engine with an app-managed provider/model and optional worktree/desktop VM |
+| `gate`      | `channel`, `prompt`, `timeout`, `on_timeout`       | Pauses execution for human approval in Inbox or via Telegram                            |
+| `wait`      | `duration` or `until`                              | Waits for a relative duration or an ISO-8601 timestamp                                  |
 | `loop`      | `over`, `as`, `max_iterations`, `body`             | Iterates over an array output from upstream nodes                                       |
-| `parallel`  | `branches`                                         | Executes multiple branches concurrently                                                 |
-| `subflow`   | `workflow_id`, `version`, `inputs`                 | Invokes another workflow as a modular sub-step                                          |
-| `code`      | `language`, `script`, `timeout_ms`                 | Executes sandboxed JavaScript with timeouts                                             |
+| `parallel`  | `branches`, `join`                                 | Executes ordered node paths concurrently with `all` or `any` joins                      |
+| `subflow`   | `workflow_id`, `version`, `with`                   | Invokes another workflow as a modular sub-step                                          |
+| `code`      | `language`, `code`, `timeout_ms`                   | Runs inline JavaScript or Bash on the backend host with a timeout                       |
 | `const`     | `values`                                           | Exposes constant values to downstream nodes                                             |
-| `end`       | `output`, `message`                                | Marks workflow execution termination                                                    |
+| `end`       | `status`, `output`                                 | Marks workflow execution termination                                                    |
+
+### GitHub Issue → PR on the canvas (Rust backend)
+
+Choose **Templates → GitHub Issue → Pull Request**. In the Workspace node, select
+an existing registered repository; set its base branch and adjust the Check node's
+command for that project. The Label Gate defaults to the `agent` label; edit its
+JSONata expression to require another label or a more complex label rule. Select
+an app-managed model on the Agent node if needed.
+Save before using **Test Run**, which executes real actions and is not a dry run.
+For manual testing use a payload such as:
+
+```json
+{"repository":{"full_name":"owner/repo"},"issue":{"number":123}}
+```
+
+The new `workspace` node checks the registered repository root and GitHub origin
+against the event repository. It returns `workspace_id`, `cwd`, `repository`, and
+`base_branch`. The `worktree` node takes `workspace_from = "workspace"`, fetches
+the configured base branch, and creates a fresh `zero-code/…` branch in the app's
+data directory. It returns `cwd`, `branch`, `base_commit`, and `base_branch`.
+Set `workspace_from = "worktree"` on Agent and Shell nodes to use that directory.
+When `workspace_from` is omitted, Agent and Shell nodes use the backend workspace.
+A `worktree` node always requires a preceding Workspace reference. Worktrees are
+retained for inspection after both successful and failed runs.
+
+The Rust GitHub actions implemented for this flow are `issue.get` (reads the full
+issue and checks existing PR markers), `git/publish` (commits and pushes the
+managed worktree branch), and `pull_request.create` (creates a draft PR in the
+template). Set `GITHUB_TOKEN` or `GH_TOKEN` on the backend, with access
+to the target repository, and configure Git push authentication and author
+identity. `GITHUB_API_URL` defaults to `https://api.github.com` and can point to a
+local fixture for testing. Git credentials and API credentials are separate.
+The `git/publish` action commits changes in the referenced managed worktree and
+pushes without force. No changes, Git errors, and API failures fail the run.
+
+The template uses a repository/issue item key with `concurrency = "skip"` to
+reject overlapping runs, including paused runs. PR bodies contain an issue marker
+so repeat runs skip existing open, closed, or merged PRs. Failed checks return
+to the agent with their output, with at most two retries. Test progress and step
+outputs can be reopened after a page reload. Template imports receive unique IDs.
+
+This template starts through a manual run/API call. A live GitHub webhook receiver
+is a separate integration; the trigger label alone does not subscribe to GitHub.
+The Rust backend implements Code, Loop, Parallel, and Subflow execution. It fails
+unsupported connector actions instead of returning a fake success.
 
 ### Built-in Connectors
 
@@ -317,7 +371,7 @@ All configuration is handled through environment variables:
 | `ZC_CUA_VIEWER_PORT`          | `6081`                                        | Host port mapped to the TryCua websockify noVNC server        |
 | `ZC_CUA_VIEWER_BASE_URL`      | unset                                         | External URL for noVNC viewer when deployed behind proxy      |
 | `ZC_CUA_VIEWER_WS_PATH`       | `cua-vnc/websockify`                          | WebSocket path for noVNC websockify traffic                   |
-| `OPENAI_API_KEY`              | unset                                         | API key for OpenAI LLM nodes (`PAWS_API_KEY` also supported)  |
+| `OPENAI_API_KEY`              | unset                                         | Optional credential reference configured in Providers  |
 | `GITHUB_TOKEN`                | unset                                         | GitHub personal access token (`GH_TOKEN` also supported)      |
 | `LINEAR_API_KEY`              | unset                                         | Linear API key for issue management                           |
 | `TELEGRAM_BOT_TOKEN`          | unset                                         | Telegram bot token for notifications and gate callbacks       |
@@ -328,6 +382,70 @@ All configuration is handled through environment variables:
 | `ZC_COOKIE_SECURE`            | `1`                                           | Set to `0` when serving plain HTTP on loopback                |
 | `ZC_DATA_DIR`                 | `./.zero-code`                                | Directory storing secrets, users, and session artifacts       |
 | `ZC_USERS_FILE`               | `$ZC_DATA_DIR/users.json`                     | JSON file storing user credentials and scrypt password hashes |
+
+### Shared LLM providers
+
+Open **Providers** (`/settings/providers`) to add an OpenAI-compatible endpoint,
+set its API key (or an environment variable reference), and sync its model list.
+Choose one default provider. New chats can select a provider independently of
+Codex or AGY; each conversation retains that provider when reopened.
+
+For an existing custom Codex setup, **Import from local Codex** reads the backend
+host's `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`), reuses its
+`env_key`, and syncs its catalog. The referenced variable must be available to
+the backend. Personal Codex and AGY configuration files are never modified.
+For BoltPixel, use `https://llm.boltpixel.com/v1`; catalog discovery tries
+`/v1/model-catalog`, then `/v1/models` on 404. An explicit catalog URL overrides
+this discovery. Both rich `models` catalogs and standard OpenAI `data` lists
+are accepted.
+
+The registry lives in `$ZC_DATA_DIR/providers.json` (default `.zero-code/`),
+with owner-only file permissions on Unix. API responses omit stored keys;
+blank keys preserve the existing secret, and **Clear saved API key** removes it.
+Keys are passed to child processes through environment variables. Engine files
+live under `$ZC_DATA_DIR/provider-runtime/<provider-id>/`:
+
+- Codex gets an app-owned `CODEX_HOME`, a local model catalog, and Responses API
+  configuration. Web search is disabled because compatible providers need not
+  implement OpenAI-hosted tools. App-owned Codex sessions stay separate from
+  personal Codex sessions. Older conversations continue using their native engine configuration.
+- AGY gets `ANTIGRAVITY_ADMIN_SETTINGS_PATH` and gateway environment variables.
+  It requires explicit `context_window` and `max_output_tokens` in the catalog;
+  missing limits produce an actionable error. Its runtime output budget is
+  capped at a quarter of context; the catalog's declared maximum stays intact.
+- Workflow LLM nodes call `/chat/completions` directly with the same credentials.
+  Failures and truncated/invalid JSON output fail the step instead of generating
+  a placeholder response. The default completion budget is capped at 8,192 tokens.
+
+LLM nodes use `provider = "default"` (or a registry provider ID) and may omit
+`model` to use the provider default. Agent nodes keep `provider = "codex"` or
+`"agy"` for the engine, and accept `llm_provider` and `model` for LLM selection.
+The workflow properties panel exposes these choices. Existing LLM nodes with
+legacy provider names such as `openai` must select a configured registry entry
+or **App default**. The CLI reads the same registry; point it at the same
+`ZC_DATA_DIR` when running outside the app checkout.
+
+When no app provider is configured, ACP engines keep their existing native
+configuration. Direct LLM steps require an app provider. Provider changes apply
+to newly launched engine processes; running sessions keep their connection.
+The environment-only AGY setup below remains available for deployments that
+prefer native engine configuration.
+
+The Rust backend shares one ACP engine process across chats in the same
+workspace using the same engine, launch command and provider configuration.
+Each chat has its own ACP session, model, permissions, transcript and cancel
+requests. New sessions reuse the initialized engine; closing one chat releases
+only that session. A provider or catalog change selects a new engine for new
+chats while existing chats finish on their current engine. A process failure
+affects its sessions; reopening a saved chat launches a replacement and reloads
+its history.
+
+Detached sessions are released after `ZC_IDLE_GRACE_SECS` (default 180 seconds;
+running turns get ten times that grace). Once its last session is released, an
+engine stays warm for another grace period, then the idle sweep stops it.
+Server shutdown stops all owned engines. `WORKFLOW_ACP_BACKEND=legacy` keeps
+the previous process-per-chat transport. Workflow agent steps and CLI runs
+still use their own short-lived processes.
 
 ### ACP Agent Permissions
 
@@ -342,7 +460,7 @@ or via `INITIAL_AGENT_MODE`:
 
 ### Antigravity (AGY) Provider & Custom Model Gateway
 
-Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the server launches `agy acp` over stdio (`WORKFLOW_ACP_AGY_CMD`).
+Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the server launches `agy acp --dangerously-skip-permissions` over stdio (`WORKFLOW_ACP_AGY_CMD`). This is AGY's Turbo-equivalent behavior: tool calls run without approval prompts. The flag is also appended to custom AGY commands. Codex defaults to `agent-full-access`. These defaults take effect when an engine starts; restart the backend to replace an already-running engine.
 
 #### 1. Environment Variables (`.env`)
 

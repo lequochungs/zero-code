@@ -70,7 +70,7 @@ export interface AgentStartMessage {
   prompt: string;
   /** Workspace the agent should run in; resolved server-side. */
   workspaceId: string;
-  /** Session settings to apply before the first prompt (id → value). */
+  /** Session settings (id → value). `__llm_provider` is app-owned and never forwarded to ACP. */
   config?: Record<string, string>;
   attachments?: AgentPromptAttachment[];
   nodeId?: string;

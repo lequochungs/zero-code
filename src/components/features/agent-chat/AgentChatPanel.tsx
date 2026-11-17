@@ -15,6 +15,7 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
+import { useProviders } from "#/api/providers";
 import type { WorkspaceSummary } from "#/api/workspaces";
 import { useChatStore } from "#/stores/chat-store";
 import { useShellStore } from "#/stores/shell-store";
@@ -54,17 +55,25 @@ function StatusPill({
 }) {
   if (waiting > 0) {
     return (
-      <span className="flex shrink-0 items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-200">
+      <span
+        aria-label="Needs you"
+        title="Needs you"
+        className="flex shrink-0 items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-200"
+      >
         <ShieldAlert className="h-3 w-3" aria-hidden />
-        Needs you
+        <span className="hidden @[24rem]/composer:inline">Needs you</span>
       </span>
     );
   }
   if (running) {
     return (
-      <span className="flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+      <span
+        aria-label="Working"
+        title="Working"
+        className="flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200"
+      >
         <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-        Working
+        <span className="hidden @[24rem]/composer:inline">Working</span>
       </span>
     );
   }
@@ -88,6 +97,7 @@ export function AgentChatPanel({
   );
   const session = useChatStore((state) => state.sessions[activeKey]);
   const ensure = useChatStore((state) => state.ensure);
+  const llmProviders = useProviders();
   const loadConfig = useChatStore((state) => state.loadConfig);
   const markSeen = useChatStore((state) => state.markSeen);
   const toggleSidebar = useShellStore((state) => state.toggleSidebar);
@@ -122,9 +132,73 @@ export function AgentChatPanel({
   // Ask the agent for its model list early, so the picker works on turn one.
   useEffect(() => {
     loadConfig(activeKey, session?.provider ?? "codex");
-  }, [loadConfig, activeKey, session?.provider]);
+  }, [
+    loadConfig,
+    activeKey,
+    session?.provider,
+    session?.config.__llm_provider,
+  ]);
   // Once a turn exists the provider is fixed for the thread.
   const started = !empty || Boolean(session?.sessionId);
+  const llmProviderId =
+    config.__llm_provider ??
+    (started ? "native" : (llmProviders.default_provider ?? "native"));
+  const llmProvider = llmProviders.providers.find(
+    (p) => p.id === llmProviderId,
+  );
+  const modelOption = configOptions.find((o) => o.category === "model");
+  const modelValue = modelOption
+    ? (config[modelOption.id] ?? String(modelOption.currentValue ?? ""))
+    : (config.model ?? "");
+  const engineModel = modelOption?.options.find((m) => m.value === modelValue);
+  const registryModel = llmProvider?.models.find(
+    (m) =>
+      m.id === modelValue ||
+      m.id === engineModel?.name ||
+      m.name === engineModel?.name,
+  );
+  const modelKey = (providerId: string, model: string) =>
+    JSON.stringify([providerId, model]);
+  const combinedModels = started
+    ? (modelOption?.options ?? []).map((m) => ({
+        ...m,
+        value: modelKey(llmProviderId, m.value),
+        name: `${llmProvider?.name ?? "Engine"} · ${
+          llmProvider?.models.find(
+            (model) =>
+              model.id === m.value ||
+              model.id === m.name ||
+              model.name === m.name,
+          )?.name ?? m.name
+        }`,
+      }))
+    : [
+        ...(llmProviderId === "native" && modelOption?.options.length
+          ? modelOption.options.map((m) => ({
+              ...m,
+              value: modelKey("native", m.value),
+              name: `Engine · ${m.name}`,
+            }))
+          : [
+              {
+                value: modelKey("native", ""),
+                name: "Engine configuration",
+              },
+            ]),
+        ...llmProviders.providers.flatMap((p) =>
+          p.models.map((m) => ({
+            value: modelKey(p.id, m.id),
+            name: `${p.name} · ${m.name}`,
+          })),
+        ),
+      ];
+  const combinedSelection = modelKey(
+    llmProviderId,
+    started ? modelValue : (registryModel?.id ?? modelValue),
+  );
+  const combinedLabel = `${
+    llmProvider?.name ?? (llmProviderId === "native" ? "Engine" : llmProviderId)
+  } · ${(registryModel?.name ?? engineModel?.name ?? config.__model_name ?? modelValue) || "Default"}`;
 
   const updatePinned = useCallback(() => {
     const node = scrollRef.current;
@@ -408,6 +482,11 @@ export function AgentChatPanel({
         ) : null}
       </div>
 
+      {session?.configError ? (
+        <p role="status" className="px-4 py-2 text-xs text-rose-300">
+          {session.configError}
+        </p>
+      ) : null}
       <ChatComposer
         controls={
           <>
@@ -417,6 +496,45 @@ export function AgentChatPanel({
               models={session?.models ?? []}
               loading={session?.configStatus === "loading"}
               provider={provider}
+              modelChoices={
+                provider !== "simulate" ? combinedModels : undefined
+              }
+              modelSelection={
+                provider !== "simulate" ? combinedSelection : undefined
+              }
+              modelLabel={provider !== "simulate" ? combinedLabel : undefined}
+              onSelectModel={
+                provider !== "simulate"
+                  ? (value) => {
+                      const [providerId, modelId] = JSON.parse(value) as [
+                        string,
+                        string,
+                      ];
+                      const choice = llmProviders.providers
+                        .find((p) => p.id === providerId)
+                        ?.models.find((m) => m.id === modelId);
+                      if (
+                        providerId === llmProviderId &&
+                        !session?.configError
+                      ) {
+                        const engineChoice = modelOption?.options.find(
+                          (m) =>
+                            m.value === modelId ||
+                            m.name === modelId ||
+                            m.name === choice?.name,
+                        );
+                        if (engineChoice) return engineChoice.value;
+                      }
+                      actions.selectProviderModel(
+                        activeKey,
+                        providerId,
+                        modelId,
+                        choice?.name,
+                      );
+                      return undefined;
+                    }
+                  : undefined
+              }
               onChange={(configId, value) =>
                 actions.setConfig(activeKey, configId, value)
               }
@@ -426,7 +544,7 @@ export function AgentChatPanel({
             {started ? (
               <span
                 title="Agent provider for this conversation"
-                className="flex items-center rounded-md border border-neutral-800 bg-neutral-900/60 px-2 py-1 text-[11px] text-neutral-400"
+                className="flex shrink-0 items-center rounded-md border border-neutral-800 bg-neutral-900/60 px-2 py-1 text-[11px] text-neutral-400"
               >
                 {providerLabel(provider)}
               </span>
@@ -441,7 +559,7 @@ export function AgentChatPanel({
                 }
                 aria-label="Agent provider"
                 title="Agent provider"
-                className="cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
+                className="max-w-20 shrink-0 cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
               >
                 <option value="codex">Codex</option>
                 <option value="agy">AGY</option>
@@ -451,7 +569,7 @@ export function AgentChatPanel({
             {workspace.branch ? (
               <span
                 title={workspace.branch}
-                className="flex max-w-28 min-w-0 items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400"
+                className="hidden max-w-28 min-w-0 items-center gap-1 rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-0.5 font-mono text-[10px] text-neutral-400 @[28rem]/composer:flex"
               >
                 <GitBranch className="h-3 w-3 shrink-0" aria-hidden />
                 <span className="truncate">{workspace.branch}</span>
@@ -463,10 +581,13 @@ export function AgentChatPanel({
                 type="button"
                 onClick={() => actions.reconnect(activeKey)}
                 title="The socket to the agent dropped. Click to attach again."
-                className="flex cursor-pointer items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+                aria-label="Reconnect"
+                className="flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
               >
                 <RefreshCw className="size-3" aria-hidden />
-                Reconnect
+                <span className="hidden @[28rem]/composer:inline">
+                  Reconnect
+                </span>
               </button>
             ) : null}
           </>
@@ -476,6 +597,10 @@ export function AgentChatPanel({
         onSubmit={submit}
         onStop={() => actions.stop(activeKey)}
         running={running}
+        disabled={
+          !started &&
+          (session?.configStatus === "loading" || Boolean(session?.configError))
+        }
         attachments={draftAttachments}
         onAddAttachments={(attachments) =>
           actions.addDraftAttachments(activeKey, attachments)

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { X, Play, Loader2, CheckCircle, XCircle } from "lucide-react";
 import {
   triggerWorkflowRun,
@@ -10,21 +10,74 @@ import {
 interface WorkflowDryRunModalProps {
   open: boolean;
   workflowId: string;
+  triggerConnector?: string;
   onClose: () => void;
+}
+
+function exitCode(step: RunStepItem): number | undefined {
+  if (
+    step.output &&
+    typeof step.output === "object" &&
+    "exitCode" in step.output &&
+    typeof step.output.exitCode === "number"
+  )
+    return step.output.exitCode;
+  return undefined;
 }
 
 export function WorkflowDryRunModal({
   open,
   workflowId,
+  triggerConnector,
   onClose,
 }: WorkflowDryRunModalProps) {
   const [payloadText, setPayloadText] = useState(
-    '{\n  "identifier": "ENG-101",\n  "title": "Sample test issue",\n  "state": { "name": "Todo" },\n  "labels": [{ "name": "agent" }]\n}',
+    triggerConnector === "github"
+      ? JSON.stringify(
+          { repository: { full_name: "owner/repo" }, issue: { number: 123 } },
+          null,
+          2,
+        )
+      : '{\n  "identifier": "ENG-101",\n  "title": "Sample test issue",\n  "state": { "name": "Todo" },\n  "labels": [{ "name": "agent" }]\n}',
   );
   const [running, setRunning] = useState(false);
   const [activeRun, setActiveRun] = useState<RunItem | null>(null);
   const [steps, setSteps] = useState<RunStepItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+
+  const runKey = `zero-code:workflow-test:${workflowId}`;
+  const runId = activeRun?.id;
+  useEffect(() => {
+    const id = runId || localStorage.getItem(runKey);
+    if (!open || !id) return;
+    let cancelled = false;
+    let restoredPayload = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const details = await fetchRunDetails(id);
+        if (cancelled) return;
+        if (!restoredPayload) {
+          setPayloadText(JSON.stringify(details.run.trigger_payload, null, 2));
+          restoredPayload = true;
+        }
+        setActiveRun(details.run);
+        setSteps(details.steps);
+        setRunning(details.run.status === "running");
+        if (details.run.status === "running") timer = setTimeout(poll, 800);
+      } catch (err) {
+        if (!cancelled) {
+          setError(String(err));
+          setRunning(false);
+        }
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [open, runKey, runId]);
 
   if (!open) return null;
 
@@ -35,26 +88,16 @@ export function WorkflowDryRunModal({
       let payload: Record<string, unknown> = {};
       if (payloadText.trim()) {
         payload = JSON.parse(payloadText);
+        if (!payload || Array.isArray(payload) || typeof payload !== "object")
+          throw new Error("Payload must be a JSON object");
       }
 
       const res = await triggerWorkflowRun(workflowId, payload);
       setActiveRun(res.run);
+      setRunning(res.run.status === "running");
 
-      // Poll run details
-      const interval = setInterval(async () => {
-        try {
-          const details = await fetchRunDetails(res.run.id);
-          setActiveRun(details.run);
-          setSteps(details.steps);
-          if (details.run.status !== "running") {
-            clearInterval(interval);
-            setRunning(false);
-          }
-        } catch {
-          clearInterval(interval);
-          setRunning(false);
-        }
-      }, 800);
+      localStorage.setItem(runKey, res.run.id);
+      setSteps([]);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : String(err));
       setRunning(false);
@@ -69,12 +112,13 @@ export function WorkflowDryRunModal({
           <div className="flex items-center gap-2">
             <Play className="h-4 w-4 text-emerald-400" />
             <h3 className="text-sm font-semibold text-neutral-100">
-              Test Run (Dry-run)
+              Test Workflow
             </h3>
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close test workflow"
             className="rounded p-1 text-neutral-400 hover:bg-neutral-800"
           >
             <X className="h-4 w-4" />
@@ -84,10 +128,19 @@ export function WorkflowDryRunModal({
         {/* Content */}
         <div className="flex-1 space-y-4 overflow-y-auto p-6 text-xs text-neutral-200">
           <div>
-            <span className="mb-1 block font-medium text-neutral-400">
+            <p className="mb-3 text-amber-300">
+              This executes real actions using the saved workflow version,
+              including file changes and configured external requests.
+            </p>
+            <label
+              htmlFor="workflow-test-payload"
+              className="mb-1 block font-medium text-neutral-400"
+            >
               Trigger Event Payload (JSON)
-            </span>
+            </label>
             <textarea
+              id="workflow-test-payload"
+              spellCheck={false}
               rows={5}
               value={payloadText}
               onChange={(e) => setPayloadText(e.target.value)}
@@ -96,8 +149,16 @@ export function WorkflowDryRunModal({
             />
           </div>
 
+          {activeRun?.error && (
+            <p role="alert" className="text-rose-300">
+              {activeRun.error}
+            </p>
+          )}
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-rose-300">
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-rose-300"
+            >
               {error}
             </div>
           )}
@@ -131,12 +192,12 @@ export function WorkflowDryRunModal({
                 {steps.map((st) => (
                   <div
                     key={st.id}
-                    className="flex items-center justify-between rounded-lg border border-neutral-800 bg-neutral-950 p-2"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-neutral-800 bg-neutral-950 p-2"
                   >
                     <div className="flex items-center gap-2">
-                      {st.status === "succeeded" ? (
+                      {st.status === "succeeded" && !(exitCode(st) ?? 0) ? (
                         <CheckCircle className="h-3.5 w-3.5 text-emerald-400" />
-                      ) : st.status === "failed" ? (
+                      ) : st.status === "failed" || !!exitCode(st) ? (
                         <XCircle className="h-3.5 w-3.5 text-rose-400" />
                       ) : (
                         <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
@@ -146,8 +207,21 @@ export function WorkflowDryRunModal({
                       </span>
                     </div>
                     <span className="text-[10px] text-neutral-400">
-                      {st.status}
+                      {exitCode(st) ? `exit ${exitCode(st)}` : st.status}
                     </span>
+                    {st.error && (
+                      <p role="alert" className="w-full text-rose-300">
+                        {st.error}
+                      </p>
+                    )}
+                    <details className="w-full">
+                      <summary className="cursor-pointer text-neutral-400">
+                        Output
+                      </summary>
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all p-2">
+                        {JSON.stringify(st.output, null, 2)}
+                      </pre>
+                    </details>
                   </div>
                 ))}
               </div>
@@ -160,6 +234,7 @@ export function WorkflowDryRunModal({
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close test workflow"
             className="rounded-lg border border-neutral-700 px-4 py-2 text-xs font-medium text-neutral-300 hover:bg-neutral-800"
           >
             Close

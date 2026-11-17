@@ -9,6 +9,7 @@ export interface AgentConfigResponse {
   models?: AgentModelOption[];
   /** Present when the agent could not be reached; the picker just hides. */
   error?: string;
+  llmProvider?: string;
 }
 
 /**
@@ -18,10 +19,11 @@ export interface AgentConfigResponse {
  */
 export async function fetchAgentConfig(
   provider: string,
+  llmProvider?: string,
 ): Promise<AgentConfigResponse> {
   try {
     const response = await fetch(
-      `/api/agent/config?provider=${encodeURIComponent(provider)}`,
+      `/api/agent/config?provider=${encodeURIComponent(provider)}${llmProvider ? `&llm_provider=${encodeURIComponent(llmProvider)}` : ""}`,
     );
     if (!response.ok) return { configOptions: [], models: [] };
     return (await response.json()) as AgentConfigResponse;

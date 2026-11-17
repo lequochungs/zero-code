@@ -32,6 +32,27 @@ export interface ConnectorDefinition {
 }
 
 export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
+  git: {
+    id: "git",
+    name: "Git",
+    description: "Publish changes from a managed worktree",
+    events: [],
+    actions: [
+      {
+        id: "publish",
+        name: "Commit and push",
+        description: "Commit changes and push the managed branch without force",
+        params: [
+          {
+            name: "message",
+            label: "Commit message",
+            type: "string",
+            required: true,
+          },
+        ],
+      },
+    ],
+  },
   manual: {
     id: "manual",
     name: "Manual Run",
@@ -112,6 +133,26 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
       },
     ],
     actions: [
+      {
+        id: "issue.get",
+        name: "Read issue and check duplicate PR",
+        description:
+          "Read the issue and search all PRs for its zero-code marker",
+        params: [
+          {
+            name: "repo",
+            label: "Repository (owner/repo)",
+            type: "string",
+            required: true,
+          },
+          {
+            name: "issue_number",
+            label: "Issue number",
+            type: "string",
+            required: true,
+          },
+        ],
+      },
       {
         id: "issue.create",
         name: "Create Issue",
@@ -200,6 +241,12 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
           { name: "title", label: "PR Title", type: "string", required: true },
           { name: "body", label: "PR Body", type: "string" },
           { name: "draft", label: "Draft PR", type: "boolean", default: false },
+          {
+            name: "marker",
+            label: "Issue marker (from Read issue)",
+            type: "string",
+            required: true,
+          },
         ],
       },
       {
@@ -440,10 +487,10 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
           { name: "cwd", label: "Working Directory", type: "string" },
           { name: "env", label: "Environment Variables", type: "json" },
           {
-            name: "timeout_seconds",
-            label: "Timeout (seconds)",
+            name: "timeout_ms",
+            label: "Timeout (milliseconds)",
             type: "number",
-            default: 60,
+            default: 120000,
           },
         ],
       },
@@ -530,6 +577,37 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
     ],
   },
 };
+
+export const EXECUTABLE_ACTIONS = [
+  "http/request",
+  "shell/exec",
+  "git/publish",
+  "github/issue.get",
+  "github/issue.create",
+  "github/issue.comment",
+  "github/label.add",
+  "github/pull_request.create",
+  "github/pull_request.review",
+  "github/pull_request.merge",
+  "linear/issue.create",
+  "linear/issue.update_state",
+  "linear/issue.comment",
+  "telegram/message.send",
+  "telegram/message.send_approval",
+  "cua/desktop.screenshot",
+  "cua/desktop.click",
+  "cua/desktop.type_text",
+  "cua/desktop.exec",
+] as const;
+
+export function isActionExecutable(
+  connectorId: string,
+  actionId: string,
+): boolean {
+  return EXECUTABLE_ACTIONS.includes(
+    `${connectorId}/${actionId}` as (typeof EXECUTABLE_ACTIONS)[number],
+  );
+}
 
 export function getConnector(
   connectorId: string,

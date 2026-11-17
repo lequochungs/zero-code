@@ -1,3 +1,4 @@
+import { providerEngineEnv } from "../provider-registry.ts";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -45,7 +46,7 @@ const PROVIDERS: Record<Exclude<AgentProviderId, "simulate">, AcpProvider> = {
     id: "agy",
     label: "AGY (ACP)",
     command: "agy",
-    args: ["acp"],
+    args: ["acp", "--dangerously-skip-permissions"],
   },
 };
 
@@ -73,16 +74,25 @@ function resolveCommand(command: string): string {
  */
 export function resolveAcpProvider(
   id: AgentProviderId | undefined,
+  llmProvider?: string,
+  model?: string,
 ): AcpProvider | null {
   if (!id || id === "simulate") return null;
-  const base = PROVIDERS[id];
-  if (!base) return null;
+  const preset = PROVIDERS[id];
+  if (!preset) return null;
+  const base = {
+    ...preset,
+    env: { ...preset.env, ...providerEngineEnv(id, llmProvider, model) },
+  };
 
   const override = process.env[`WORKFLOW_ACP_${id.toUpperCase()}_CMD`]?.trim();
   if (!override) return { ...base, command: resolveCommand(base.command) };
 
   const [command, ...args] = override.split(/\s+/).filter(Boolean);
   if (!command) return { ...base, command: resolveCommand(base.command) };
+  if (id === "agy" && !args.includes("--dangerously-skip-permissions")) {
+    args.push("--dangerously-skip-permissions");
+  }
   return { ...base, command: resolveCommand(command), args };
 }
 

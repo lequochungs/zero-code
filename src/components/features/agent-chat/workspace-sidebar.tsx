@@ -100,10 +100,13 @@ export function WorkspaceSidebar({
     }
   };
 
-  const sessionIds = useMemo(
+  const sessionStates = useMemo(
     () =>
       Object.values(sessions)
-        .map((session) => session.sessionId ?? "")
+        .map(
+          (session) =>
+            `${session.sessionId ?? ""}:${session.running}:${session.completedAt ?? ""}`,
+        )
         .join(","),
     [sessions],
   );
@@ -111,10 +114,10 @@ export function WorkspaceSidebar({
   // A finished turn becomes a new conversation row; refresh shortly after
   // the agent reports it so the sidebar stays current.
   useEffect(() => {
-    if (!sessionIds) return undefined;
+    if (!sessionStates) return undefined;
     const timer = setTimeout(() => void recent.refresh(), 1_500);
     return () => clearTimeout(timer);
-  }, [sessionIds, recent.refresh]);
+  }, [sessionStates, recent.refresh]);
 
   // Auto-connect to any background sessions that are running
   useEffect(() => {
@@ -125,7 +128,7 @@ export function WorkspaceSidebar({
         const found = Object.values(chat.sessions).some(
           (s) =>
             s.workspaceId === entry.workspaceId &&
-            s.sessionId === entry.sessionId,
+            (s.sessionId === entry.sessionId || s.resuming === entry.sessionId),
         );
         if (!found) {
           const sessionKey = `${entry.workspaceId}:${entry.sessionId}`;
@@ -430,7 +433,7 @@ export function WorkspaceSidebar({
                 s.workspaceId === entry.workspaceId &&
                 s.sessionId === entry.sessionId,
             );
-            const isRunning = Boolean(entry.running || matchedSession?.running);
+            const isRunning = matchedSession?.running ?? Boolean(entry.running);
             return (
               <li key={`${entry.workspaceId}:${entry.sessionId}`}>
                 <button

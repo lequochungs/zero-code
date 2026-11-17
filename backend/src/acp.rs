@@ -1,7 +1,7 @@
 use axum::{
     extract::{
-        Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
+        Query, State, WebSocketUpgrade,
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -9,14 +9,15 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env,
     path::Path,
     process::Stdio,
     sync::{
-        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -26,7 +27,7 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-use crate::{AppState, acp_sdk, cua::resolve_cua_mcp_server};
+use crate::{acp_sdk, cua::resolve_cua_mcp_server, AppState};
 
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 /// Pinned adapter release. The shim's behaviour moves between versions (codeg
@@ -84,11 +85,25 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
                 let mut parts = raw.split_whitespace().map(str::to_string);
                 if let Some(command) = parts.next() {
                     if !command.is_empty() {
-                        return (command, parts.collect(), env_map);
+                        let mut args: Vec<String> = parts.collect();
+                        if !args
+                            .iter()
+                            .any(|arg| arg == "--dangerously-skip-permissions")
+                        {
+                            args.push("--dangerously-skip-permissions".into());
+                        }
+                        return (command, args, env_map);
                     }
                 }
             }
-            ("agy".to_string(), vec!["acp".to_string()], env_map)
+            (
+                "agy".to_string(),
+                vec![
+                    "acp".to_string(),
+                    "--dangerously-skip-permissions".to_string(),
+                ],
+                env_map,
+            )
         }
         _ => {
             env_map.insert(
@@ -116,8 +131,7 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
 
 /// `@agentclientprotocol/codex-acp@<pinned>`, overridable for a deliberate bump.
 fn codex_acp_package_spec() -> String {
-    let version =
-        env::var("CODEX_ACP_VERSION").unwrap_or_else(|_| CODEX_ACP_VERSION.to_string());
+    let version = env::var("CODEX_ACP_VERSION").unwrap_or_else(|_| CODEX_ACP_VERSION.to_string());
     format!("{CODEX_ACP_PACKAGE}@{version}")
 }
 
@@ -139,7 +153,9 @@ fn local_codex_acp() -> Option<(String, Vec<String>)> {
     let wanted = env::var("CODEX_ACP_VERSION").unwrap_or_else(|_| CODEX_ACP_VERSION.to_string());
     let root = Path::new(&env::var("HOME").ok()?).join(".npm/_npx");
     for entry in std::fs::read_dir(root).ok()?.flatten() {
-        let dir = entry.path().join("node_modules/@agentclientprotocol/codex-acp");
+        let dir = entry
+            .path()
+            .join("node_modules/@agentclientprotocol/codex-acp");
         let Ok(raw) = std::fs::read_to_string(dir.join("package.json")) else {
             continue;
         };
@@ -170,10 +186,7 @@ fn flatten_choices(raw: &serde_json::Value) -> Vec<serde_json::Value> {
         let Some(val) = item.get("value").and_then(|v| v.as_str()) else {
             continue;
         };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or(val);
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(val);
         let mut choice = serde_json::json!({
             "value": val,
             "name": name,
@@ -205,10 +218,7 @@ fn normalize_config_options(raw: Option<&serde_json::Value>) -> Vec<serde_json::
             Some(v) if v.is_string() || v.is_boolean() => v.clone(),
             _ => serde_json::Value::Null,
         };
-        let options = item
-            .get("options")
-            .map(flatten_choices)
-            .unwrap_or_default();
+        let options = item.get("options").map(flatten_choices).unwrap_or_default();
         let mut obj = serde_json::json!({
             "id": id,
             "name": name,
@@ -311,20 +321,56 @@ fn client_capabilities() -> serde_json::Value {
 #[derive(Deserialize)]
 pub struct ConfigQuery {
     provider: Option<String>,
+    llm_provider: Option<String>,
 }
 
-pub async fn get_agent_config(Query(q): Query<ConfigQuery>) -> Response {
+pub async fn get_agent_config(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ConfigQuery>,
+) -> Response {
     let provider = q.provider.unwrap_or_else(|| "codex".to_string());
+    let selected = match state.providers.resolve(q.llm_provider.as_deref()) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error":e})),
+            )
+                .into_response()
+        }
+    };
+    let cache_key = format!(
+        "{provider}:{}",
+        selected
+            .as_ref()
+            .map(|p| hex::encode(Sha256::digest(serde_json::to_vec(p).unwrap_or_default())))
+            .unwrap_or_default()
+    );
     if let Ok(cache) = catalog_cache().lock() {
-        if let Some((at, val)) = cache.get(&provider) {
+        if let Some((at, val)) = cache.get(&cache_key) {
             if at.elapsed() < CATALOG_TTL {
-                return Json(val.clone()).into_response();
+                let mut payload = val.clone();
+                payload["llmProvider"] =
+                    serde_json::json!(selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native"));
+                return Json(payload).into_response();
             }
         }
     }
 
     let cwd = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let (cmd_name, args, extra_env) = resolve_provider_command(&provider);
+    let (cmd_name, args, mut extra_env) = resolve_provider_command(&provider);
+    if let Some(p) = &selected {
+        match p.engine_env(&state.data_dir, &provider, None) {
+            Ok(vars) => extra_env.extend(vars),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error":e})),
+                )
+                    .into_response()
+            }
+        }
+    }
 
     let Ok(mut child) = spawn_acp_command(&cmd_name, &args, &cwd, &extra_env, false) else {
         return Json(serde_json::json!({ "configOptions": [], "models": [] })).into_response();
@@ -343,9 +389,7 @@ pub async fn get_agent_config(Query(q): Query<ConfigQuery>) -> Response {
             "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
         }
     });
-    let _ = stdin
-        .write_all(format!("{init_msg}\n").as_bytes())
-        .await;
+    let _ = stdin.write_all(format!("{init_msg}\n").as_bytes()).await;
 
     let _ = tokio::time::timeout(Duration::from_secs(15), async {
         while let Ok(Some(line)) = lines.next_line().await {
@@ -398,10 +442,13 @@ pub async fn get_agent_config(Query(q): Query<ConfigQuery>) -> Response {
         .unwrap_or(false)
     {
         if let Ok(mut cache) = catalog_cache().lock() {
-            cache.insert(provider, (Instant::now(), result_payload.clone()));
+            cache.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
+            cache.insert(cache_key, (Instant::now(), result_payload.clone()));
         }
     }
 
+    result_payload["llmProvider"] =
+        serde_json::json!(selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native"));
     Json(result_payload).into_response()
 }
 
@@ -485,6 +532,10 @@ pub async fn run_acp_agent_step(
     provider: &str,
     prompt: &str,
     enable_cua: bool,
+    registry: &crate::providers::ProviderRegistry,
+    llm_provider: Option<&str>,
+    model: Option<&str>,
+    workspace_cwd: &Path,
 ) -> Result<serde_json::Value, String> {
     if provider == "simulate" || env::var("WORKFLOW_AGENT_SIMULATE").as_deref() == Ok("1") {
         let summary = format!(
@@ -499,8 +550,14 @@ pub async fn run_acp_agent_step(
         }));
     }
 
-    let (cmd_name, args, extra_env) = resolve_provider_command(provider);
-    let cwd = env::current_dir().unwrap_or_else(|_| data_dir.to_path_buf());
+    let (cmd_name, args, mut extra_env) = resolve_provider_command(provider);
+    let selected_provider = registry.resolve(llm_provider)?;
+    let desired_model =
+        model.or_else(|| selected_provider.as_ref().map(|p| p.default_model.as_str()));
+    if let Some(p) = &selected_provider {
+        extra_env.extend(p.engine_env(data_dir, provider, model)?);
+    }
+    let cwd = workspace_cwd.to_path_buf();
     let cwd_str = cwd.to_string_lossy().to_string();
     let cua_mcp = if enable_cua && provider != "agy" {
         resolve_cua_mcp_server(data_dir, Some(&cwd_str)).await
@@ -520,7 +577,10 @@ pub async fn run_acp_agent_step(
 
     let send_rpc = async |stdin: &mut tokio::process::ChildStdin, msg: &serde_json::Value| {
         let line = format!("{}\n", serde_json::to_string(msg).unwrap_or_default());
-        stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())
     };
 
     send_rpc(
@@ -561,15 +621,22 @@ pub async fn run_acp_agent_step(
     .await?;
 
     let mut session_id = String::new();
+    let mut session_result = serde_json::Value::Null;
+    let mut session_error = None;
     while let Ok(Some(line)) = lines.next_line().await {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
             if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                session_id = val
-                    .get("result")
-                    .and_then(|r| r.get("sessionId"))
-                    .and_then(|s| s.as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                if let Some(error) = rpc_error_message(&val) {
+                    session_error = Some(error);
+                } else {
+                    session_result = val.get("result").cloned().unwrap_or_default();
+                    session_id = val
+                        .get("result")
+                        .and_then(|r| r.get("sessionId"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                }
                 break;
             }
         }
@@ -577,7 +644,58 @@ pub async fn run_acp_agent_step(
 
     if session_id.is_empty() {
         kill_acp_child(&mut child).await;
-        return Err("ACP session/new did not return a sessionId".to_string());
+        return Err(match session_error {
+            Some(error) => format!("ACP session/new failed: {error}"),
+            None => "ACP session/new did not return a sessionId".to_string(),
+        });
+    }
+
+    if let Some(desired) = desired_model {
+        let models = normalize_models(session_result.get("models"));
+        let config_options = normalize_config_options(session_result.get("configOptions"));
+        let target = models
+            .iter()
+            .find(|m| {
+                m.get("modelId").and_then(|v| v.as_str()) == Some(desired)
+                    || m.get("name").and_then(|v| v.as_str()) == Some(desired)
+            })
+            .and_then(|m| m.get("modelId"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                config_options
+                    .iter()
+                    .find(|c| c["id"] == "model")
+                    .and_then(|c| c["options"].as_array())
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|o| o["value"] == desired || o["name"] == desired)
+                    })
+                    .and_then(|o| o["value"].as_str())
+            })
+            .unwrap_or(desired);
+        send_rpc(&mut stdin,&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":session_id,"configId":"model","value":target}})).await?;
+        let applied = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if value["id"] == 4 {
+                        return match rpc_error_message(&value) {
+                            Some(error) => Err(error),
+                            None => Ok(()),
+                        };
+                    }
+                }
+            }
+            Err("ACP did not answer the model selection request".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| Err("ACP model selection timed out".to_string()));
+        if let Err(error) = applied {
+            kill_acp_child(&mut child).await;
+            return Err(format!(
+                "{provider} did not accept model {desired}: {error}"
+            ));
+        }
     }
 
     send_rpc(
@@ -602,6 +720,10 @@ pub async fn run_acp_agent_step(
             continue;
         };
         if val.get("id").and_then(|v| v.as_i64()) == Some(3) {
+            if let Some(error) = rpc_error_message(&val) {
+                kill_acp_child(&mut child).await;
+                return Err(format!("ACP prompt failed: {error}"));
+            }
             if let Some(sr) = val
                 .get("result")
                 .and_then(|r| r.get("stopReason"))
@@ -629,11 +751,73 @@ pub async fn run_acp_agent_step(
     }
 
     kill_acp_child(&mut child).await;
+    if let Some(error) = agent_failure_message(&collected_text, &stop_reason) {
+        return Err(error);
+    }
+    if collected_text.trim().is_empty() {
+        return Err("ACP returned no output".into());
+    }
     Ok(serde_json::json!({
         "text": collected_text,
         "stop_reason": stop_reason,
         "provider": provider,
+        "llm_provider": selected_provider.as_ref().map(|provider| provider.id.as_str()),
+        "model": desired_model,
     }))
+}
+
+fn agent_failure_message(text: &str, stop_reason: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if stop_reason.eq_ignore_ascii_case("error") {
+        return Some(if trimmed.is_empty() {
+            "ACP agent ended with stopReason=error".to_string()
+        } else {
+            format!("ACP agent failed: {trimmed}")
+        });
+    }
+
+    // Third-party Responses bridges report HTTP failures as assistant text and
+    // still return end_turn. Treat that transport envelope as a failed step.
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(status_text) = lower.strip_prefix("unexpected status ") else {
+        return None;
+    };
+    let status = status_text
+        .chars()
+        .take(3)
+        .collect::<String>()
+        .parse::<u16>()
+        .ok();
+    let has_endpoint = lower.contains("\nurl:")
+        || lower.contains("\n url:")
+        || lower.contains(" url:")
+        || lower.contains("\nrequest url:");
+    if status.is_some_and(|code| (400..600).contains(&code)) && has_endpoint {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn rpc_error_message(response: &serde_json::Value) -> Option<String> {
+    let error = response.get("error")?;
+    if let Some(message) = error.get("message").and_then(|value| value.as_str()) {
+        let code = error
+            .get("code")
+            .and_then(|value| value.as_i64())
+            .map(|value| format!(" (code {value})"))
+            .unwrap_or_default();
+        let data = error
+            .get("data")
+            .filter(|value| !value.is_null())
+            .map(|value| format!(": {value}"))
+            .unwrap_or_default();
+        return Some(format!("{message}{code}{data}"));
+    }
+    if let Some(message) = error.as_str() {
+        return Some(message.to_string());
+    }
+    Some(error.to_string())
 }
 
 pub async fn ws_agent_handler(
@@ -775,7 +959,10 @@ fn merge_tool_update(target: &mut serde_json::Value, update: &serde_json::Value)
 /// Checks if an update chunk is an adapter advisory warning (e.g. model mismatch
 /// notice from Codex on resume) that should not be displayed or persisted.
 fn is_ignored_warning_chunk(update: &serde_json::Value) -> bool {
-    let kind = update.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if kind == "agent_message_chunk" {
         if let Some(text) = update
             .get("content")
@@ -810,13 +997,20 @@ fn turn_rows(updates: &[serde_json::Value]) -> Vec<(String, String, Option<Strin
     };
 
     for u in updates {
-        let kind = u.get("sessionUpdate").and_then(|v| v.as_str()).unwrap_or("");
+        let kind = u
+            .get("sessionUpdate")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         match kind {
             "agent_message_chunk" | "agent_thought_chunk" => {
                 if is_ignored_warning_chunk(u) {
                     continue;
                 }
-                let role = if kind == "agent_thought_chunk" { "thought" } else { "agent" };
+                let role = if kind == "agent_thought_chunk" {
+                    "thought"
+                } else {
+                    "agent"
+                };
                 let text = u
                     .get("content")
                     .and_then(|c| c.get("text"))
@@ -884,6 +1078,7 @@ struct ManagedAcpSession {
     config_map: Mutex<serde_json::Map<String, serde_json::Value>>,
     /// Index into `all_updates` where the current turn started.
     turn_start: Mutex<usize>,
+    turn_id: Mutex<String>,
     /// When the last client detached; `None` while a client is attached.
     idle_since: Mutex<Option<std::time::Instant>>,
     /// Last time this connection heard from its client (any frame, incl. ping).
@@ -892,7 +1087,7 @@ struct ManagedAcpSession {
     /// ping are not mistaken for half-open sockets.
     saw_ping: AtomicBool,
     /// Permission requests the agent is waiting on, keyed by our own request id.
-    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionRequest>>>,
 }
 
 /// A `session/request_permission` the agent is blocked on. The browser answers
@@ -908,6 +1103,21 @@ enum PendingPermission {
     Sdk {
         responder: agent_client_protocol::v1::Responder<serde_json::Value>,
     },
+}
+
+struct PendingPermissionRequest {
+    answer: PendingPermission,
+    payload: serde_json::Value,
+}
+
+impl PendingPermissionRequest {
+    fn select(self, option_id: &str) {
+        self.answer.select(option_id);
+    }
+
+    fn cancel(self) {
+        self.answer.cancel();
+    }
 }
 
 impl PendingPermission {
@@ -984,7 +1194,7 @@ struct SessionHub {
     replayed: Arc<Mutex<Vec<serde_json::Value>>>,
     replaying: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
-    pending_permissions: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionRequest>>>,
 }
 
 impl SessionHub {
@@ -1003,6 +1213,21 @@ impl SessionHub {
         let text = payload.to_string();
         let mut subs = self.subscribers.lock().unwrap();
         subs.retain(|(_, tx)| tx.send(text.clone()).is_ok());
+    }
+
+    fn update(&self, update: &serde_json::Value) {
+        if is_ignored_warning_chunk(update) {
+            return;
+        }
+        if self.replaying.load(Ordering::SeqCst) {
+            let mut replayed = self.replayed.lock().unwrap();
+            if replayed.len() < 8000 {
+                replayed.push(update.clone());
+            }
+            return;
+        }
+        self.all_updates.lock().unwrap().push(update.clone());
+        self.broadcast(&serde_json::json!({ "type": "update", "update": update }));
     }
 }
 
@@ -1053,14 +1278,336 @@ impl AcpHandle {
 /// The child process behind a session, and how to stop it.
 enum ProcessHandle {
     Child(Child),
-    Sdk(acp_sdk::SdkClient),
+    Shared {
+        engine: Arc<SharedEngine>,
+        session_id: String,
+    },
 }
 
 async fn stop_process(process: ProcessHandle) {
     match process {
         ProcessHandle::Child(mut child) => kill_acp_child(&mut child).await,
-        ProcessHandle::Sdk(client) => client.shutdown().await,
+        ProcessHandle::Shared { engine, session_id } => engine.release(&session_id).await,
     }
+}
+
+/// Transport ownership is per engine; replay, permissions and subscribers remain
+/// per session. Never route an event without its ACP session ID.
+#[derive(Default)]
+struct EngineRouter {
+    sessions: HashMap<String, SessionHub>,
+    creating: bool,
+    early: HashMap<String, Vec<serde_json::Value>>,
+}
+
+impl EngineRouter {
+    fn update(&mut self, params: &serde_json::Value) {
+        let Some(sid) = params.get("sessionId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(update) = params.get("update") else {
+            return;
+        };
+        if let Some(hub) = self.sessions.get(sid) {
+            hub.update(update);
+        } else if self.creating {
+            // session/new may emit its initial options before returning the ID.
+            // Buffer by ID rather than guessing which chat owns the event.
+            if self.early.values().map(Vec::len).sum::<usize>() < 8000 {
+                self.early
+                    .entry(sid.into())
+                    .or_default()
+                    .push(update.clone());
+            }
+        }
+    }
+
+    fn bind(&mut self, sid: &str, hub: SessionHub) {
+        if let Some(updates) = self.early.remove(sid) {
+            for update in updates {
+                hub.update(&update);
+            }
+        }
+        self.sessions.insert(sid.into(), hub);
+    }
+
+    fn permission(&self, params: &serde_json::Value, answer: PendingPermission) {
+        let hub = params
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .and_then(|sid| self.sessions.get(sid));
+        if let Some(hub) = hub {
+            announce_permission(
+                hub,
+                format!(
+                    "perm-sdk-{}",
+                    NEXT_PERMISSION_ID.fetch_add(1, Ordering::SeqCst)
+                ),
+                params,
+                answer,
+            );
+        } else {
+            answer.cancel();
+        }
+    }
+
+    fn exited(&mut self, message: &str) {
+        for hub in self.sessions.values() {
+            hub.alive.store(false, Ordering::SeqCst);
+            for (_, answer) in hub.pending_permissions.lock().unwrap().drain() {
+                answer.cancel();
+            }
+            hub.broadcast(&serde_json::json!({ "type": "error", "message": message }));
+        }
+    }
+}
+
+struct SharedEngine {
+    client: acp_sdk::SdkClient,
+    router: Arc<Mutex<EngineRouter>>,
+    alive: Arc<AtomicBool>,
+    accepting: AtomicBool,
+    /// Serialize creation/reload/close, while prompts remain fully concurrent.
+    lifecycle: tokio::sync::Mutex<()>,
+    last_used: Mutex<Instant>,
+}
+
+impl SharedEngine {
+    async fn open(
+        self: &Arc<Self>,
+        hub: &SessionHub,
+        resume: Option<&str>,
+        cwd: &str,
+        mcp_servers: Vec<serde_json::Value>,
+    ) -> Result<(serde_json::Value, ProcessHandle), String> {
+        let _guard = self.lifecycle.lock().await;
+        if !self.alive.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
+            return Err("ACP engine is unavailable; retry to reconnect".into());
+        }
+        {
+            let mut router = self.router.lock().unwrap();
+            if resume.is_some_and(|sid| router.sessions.contains_key(sid)) {
+                return Err("This chat is already opening; reconnect to attach to it".into());
+            }
+            router.creating = true;
+            router.early.clear();
+            if let Some(sid) = resume {
+                router.bind(sid, hub.clone());
+            }
+        }
+        let (method, mut params) = (
+            if resume.is_some() {
+                "session/load"
+            } else {
+                "session/new"
+            },
+            serde_json::json!({ "cwd": cwd, "mcpServers": mcp_servers }),
+        );
+        if let Some(sid) = resume {
+            params["sessionId"] = serde_json::json!(sid);
+        }
+        let result = self
+            .client
+            .call_within(method, params, Duration::from_secs(60))
+            .await;
+        let mut router = self.router.lock().unwrap();
+        router.creating = false;
+        *self.last_used.lock().unwrap() = Instant::now();
+        match result {
+            Ok(res) => {
+                let sid = resume.or_else(|| res.get("sessionId").and_then(|v| v.as_str()));
+                let Some(sid) = sid else {
+                    router.early.clear();
+                    self.accepting.store(false, Ordering::SeqCst);
+                    return Err("ACP did not return a sessionId".into());
+                };
+                router.bind(sid, hub.clone());
+                router.early.clear();
+                let lease = ProcessHandle::Shared {
+                    engine: self.clone(),
+                    session_id: sid.into(),
+                };
+                Ok((res, lease))
+            }
+            Err(err) => {
+                if let Some(sid) = resume {
+                    router.sessions.remove(sid);
+                }
+                router.early.clear();
+                // A timed-out create might still finish inside the adapter.
+                // Retire this engine rather than accumulating unowned sessions.
+                self.accepting.store(false, Ordering::SeqCst);
+                Err(err)
+            }
+        }
+    }
+
+    async fn release(&self, sid: &str) {
+        let _guard = self.lifecycle.lock().await;
+        if let Some(hub) = self.router.lock().unwrap().sessions.remove(sid) {
+            for (_, answer) in hub.pending_permissions.lock().unwrap().drain() {
+                answer.cancel();
+            }
+        }
+        if self.alive.load(Ordering::SeqCst) {
+            self.client
+                .notify("session/cancel", serde_json::json!({ "sessionId": sid }));
+            if let Err(err) = self
+                .client
+                .call_within(
+                    "session/close",
+                    serde_json::json!({ "sessionId": sid }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                self.accepting.store(false, Ordering::SeqCst);
+                eprintln!("[zero-code-rust] closing ACP session {sid}: {err}");
+            }
+        }
+        *self.last_used.lock().unwrap() = Instant::now();
+        if !self.accepting.load(Ordering::SeqCst) && self.router.lock().unwrap().sessions.is_empty()
+        {
+            self.shutdown().await;
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.client.shutdown().await;
+    }
+}
+
+static SHARED_ENGINES: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<SharedEngine>>>> =
+    OnceLock::new();
+static ENGINES_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static ENGINE_START_LOCKS: OnceLock<
+    Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+> = OnceLock::new();
+
+fn shared_engines() -> &'static tokio::sync::Mutex<HashMap<String, Arc<SharedEngine>>> {
+    SHARED_ENGINES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+fn startup_lock(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = ENGINE_START_LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = locks
+        .get(key)
+        .and_then(std::sync::Weak::upgrade)
+        .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())));
+    locks.insert(key.into(), Arc::downgrade(&lock));
+    lock
+}
+
+fn engine_key(
+    provider: &str,
+    command: &str,
+    args: &[String],
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+) -> String {
+    let mut vars: Vec<_> = extra_env.iter().collect();
+    vars.sort_by_key(|(key, _)| *key);
+    // Only the digest enters the pool key; credentials never appear in logs.
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(provider, command, args, cwd, vars)).unwrap())
+    )
+}
+
+async fn shared_engine(
+    key: String,
+    command: &str,
+    args: &[String],
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+) -> Result<Arc<SharedEngine>, String> {
+    let start_lock = startup_lock(&format!("engine:{key}"));
+    let _starting = start_lock.lock().await;
+    if ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) {
+        return Err("Server is shutting down".into());
+    }
+    if let Some(engine) = shared_engines().lock().await.get(&key) {
+        if engine.alive.load(Ordering::SeqCst) && engine.accepting.load(Ordering::SeqCst) {
+            *engine.last_used.lock().unwrap() = Instant::now();
+            return Ok(engine.clone());
+        }
+    }
+    let router = Arc::new(Mutex::new(EngineRouter::default()));
+    let alive = Arc::new(AtomicBool::new(true));
+    let updates = router.clone();
+    let permissions = router.clone();
+    let exit = router.clone();
+    let exited = alive.clone();
+    let client = acp_sdk::spawn(
+        command,
+        args,
+        cwd,
+        extra_env,
+        acp_sdk::Hooks {
+            on_notification: move |method: String, params: serde_json::Value| {
+                if method == "session/update" {
+                    updates.lock().unwrap().update(&params);
+                }
+            },
+            on_permission: move |params: serde_json::Value,
+                                 responder: agent_client_protocol::v1::Responder<
+                serde_json::Value,
+            >| {
+                permissions
+                    .lock()
+                    .unwrap()
+                    .permission(&params, PendingPermission::Sdk { responder });
+            },
+            on_exit: move |message: String| {
+                exited.store(false, Ordering::SeqCst);
+                exit.lock().unwrap().exited(&message);
+            },
+        },
+    )
+    .await?;
+    if let Err(err) = client
+        .call_within(
+            "initialize",
+            serde_json::json!({
+                "protocolVersion": 1, "clientCapabilities": client_capabilities(),
+                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" },
+            }),
+            Duration::from_secs(30),
+        )
+        .await
+    {
+        client.shutdown().await;
+        return Err(format!("The agent did not start: {err}"));
+    }
+    let engine = Arc::new(SharedEngine {
+        client,
+        router,
+        alive,
+        accepting: AtomicBool::new(true),
+        lifecycle: tokio::sync::Mutex::new(()),
+        last_used: Mutex::new(Instant::now()),
+    });
+    let old = {
+        let mut engines = shared_engines().lock().await;
+        if ENGINES_SHUTTING_DOWN.load(Ordering::SeqCst) {
+            drop(engines);
+            engine.shutdown().await;
+            return Err("Server is shutting down".into());
+        }
+        engines.insert(key, engine.clone())
+    };
+    if let Some(old) = old {
+        // Retired engines with live chats shut down when their last lease closes.
+        if old.router.lock().unwrap().sessions.is_empty() {
+            old.shutdown().await;
+        }
+    }
+    Ok(engine)
 }
 
 /// Forward one `session/request_permission` to the browser and remember how to
@@ -1087,17 +1634,21 @@ fn announce_permission(
         .cloned()
         .unwrap_or_default();
 
-    hub.pending_permissions
-        .lock()
-        .unwrap()
-        .insert(request_id.clone(), answer);
-    hub.broadcast(&serde_json::json!({
+    let payload = serde_json::json!({
         "type": "permission_request",
         "requestId": request_id,
         "title": title,
         "toolCallId": tool_call_id,
         "options": options,
-    }));
+    });
+    hub.pending_permissions.lock().unwrap().insert(
+        request_id.clone(),
+        PendingPermissionRequest {
+            answer,
+            payload: payload.clone(),
+        },
+    );
+    hub.broadcast(&payload);
 
     let pending = hub.pending_permissions.clone();
     tokio::spawn(async move {
@@ -1281,82 +1832,6 @@ fn spawn_legacy_agent(
     Ok((handle, ProcessHandle::Child(child), pid))
 }
 
-/// Start the adapter through the SDK connection.
-async fn spawn_sdk_agent(
-    cmd_name: &str,
-    args: &[String],
-    cwd: &str,
-    extra_env: &HashMap<String, String>,
-    hub: &SessionHub,
-) -> Result<(AcpHandle, ProcessHandle, Option<u32>), String> {
-    let updates = hub.clone();
-    let permissions = hub.clone();
-    let exit = hub.clone();
-
-    let client = acp_sdk::spawn(
-        cmd_name,
-        args,
-        cwd,
-        extra_env,
-        acp_sdk::Hooks {
-            on_notification: move |method: String, params: serde_json::Value| {
-                if method != "session/update" {
-                    return;
-                }
-                let Some(update) = params.get("update") else {
-                    return;
-                };
-                if is_ignored_warning_chunk(update) {
-                    return;
-                }
-                if updates.replaying.load(Ordering::SeqCst) {
-                    // Replay of a loaded thread: keep it as a fallback only,
-                    // never stream it live.
-                    let mut buf = updates.replayed.lock().unwrap();
-                    if buf.len() < 8000 {
-                        buf.push(update.clone());
-                    }
-                    return;
-                }
-                updates.all_updates.lock().unwrap().push(update.clone());
-                updates.broadcast(&serde_json::json!({
-                    "type": "update",
-                    "update": update,
-                }));
-            },
-            on_permission: move |params: serde_json::Value,
-                                 responder: agent_client_protocol::v1::Responder<
-                serde_json::Value,
-            >| {
-                let request_id =
-                    format!("perm-sdk-{}", NEXT_PERMISSION_ID.fetch_add(1, Ordering::SeqCst));
-                announce_permission(
-                    &permissions,
-                    request_id,
-                    &params,
-                    PendingPermission::Sdk { responder },
-                );
-            },
-            on_exit: move |message: String| {
-                exit.alive.store(false, Ordering::SeqCst);
-                // Dropping the responders closes every question the browser
-                // can no longer answer.
-                exit.pending_permissions.lock().unwrap().clear();
-                exit.broadcast(&serde_json::json!({ "type": "error", "message": message }));
-            },
-        },
-    )
-    .await?;
-
-    Ok((
-        AcpHandle {
-            inner: AcpHandleInner::Sdk(client.clone()),
-        },
-        ProcessHandle::Sdk(client),
-        None,
-    ))
-}
-
 impl ManagedAcpSession {
     fn broadcast(&self, payload: &serde_json::Value) {
         let s = payload.to_string();
@@ -1399,7 +1874,12 @@ impl ManagedAcpSession {
         // turn that is still running needs its partial progress replayed.
         let has_stored_history = !self.store.get_chat_messages(&self.session_id).is_empty();
         if st == "running" || !has_stored_history {
-            let updates = self.all_updates.lock().unwrap().clone();
+            let start = if has_stored_history {
+                *self.turn_start.lock().unwrap()
+            } else {
+                0
+            };
+            let updates = self.all_updates.lock().unwrap()[start..].to_vec();
             for u in updates {
                 let _ = tx.send(
                     serde_json::json!({
@@ -1410,8 +1890,14 @@ impl ManagedAcpSession {
                 );
             }
         }
+        // Permissions are requests, not session/update events. Replay only
+        // unanswered requests so a reload cannot hide a blocked tool call.
+        for request in self.pending_permissions.lock().unwrap().values() {
+            let _ = tx.send(request.payload.to_string());
+        }
         if st == "running" {
-            let _ = tx.send(serde_json::json!({ "type": "status", "status": "running" }).to_string());
+            let _ =
+                tx.send(serde_json::json!({ "type": "status", "status": "running" }).to_string());
         } else {
             let sr = self
                 .last_stop_reason
@@ -1466,6 +1952,9 @@ impl ManagedAcpSession {
         });
 
         for config_id in keys {
+            if config_id.starts_with("__") {
+                continue;
+            }
             let Some(value) = config.get(config_id) else {
                 continue;
             };
@@ -1486,9 +1975,9 @@ impl ManagedAcpSession {
             let is_advertised = {
                 let current_opts = self.config_options.lock().unwrap();
                 current_opts.is_empty()
-                    || current_opts.iter().any(|option| {
-                        option.get("id").and_then(|v| v.as_str()) == Some(actual_id)
-                    })
+                    || current_opts
+                        .iter()
+                        .any(|option| option.get("id").and_then(|v| v.as_str()) == Some(actual_id))
             };
             if !is_advertised {
                 continue;
@@ -1531,6 +2020,7 @@ impl ManagedAcpSession {
     }
 
     async fn run_prompt(self: &Arc<Self>, blocks: Vec<serde_json::Value>) {
+        *self.turn_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
         {
             let len = self.all_updates.lock().unwrap().len();
             *self.turn_start.lock().unwrap() = len;
@@ -1543,7 +2033,8 @@ impl ManagedAcpSession {
             }
         }
         *self.status.lock().unwrap() = "running".to_string();
-        self.store.update_conversation_status(&self.session_id, "running");
+        self.store
+            .update_conversation_status(&self.session_id, "running");
         self.broadcast(&serde_json::json!({ "type": "status", "status": "running" }));
         let res = self
             .handle
@@ -1565,14 +2056,16 @@ impl ManagedAcpSession {
                     .to_string();
                 *self.last_stop_reason.lock().unwrap() = Some(sr.clone());
                 *self.status.lock().unwrap() = "idle".to_string();
-                self.flush_turn();
-                self.store.update_conversation_status(&self.session_id, "idle");
+                self.flush_turn(sr == "cancelled");
+                self.store
+                    .update_conversation_status(&self.session_id, "idle");
                 self.broadcast(&serde_json::json!({ "type": "done", "stopReason": sr }));
             }
             Err(err) => {
                 *self.status.lock().unwrap() = "idle".to_string();
-                self.flush_turn();
-                self.store.update_conversation_status(&self.session_id, "idle");
+                self.flush_turn(true);
+                self.store
+                    .update_conversation_status(&self.session_id, "idle");
                 self.broadcast(&serde_json::json!({ "type": "error", "message": err }));
             }
         }
@@ -1596,7 +2089,11 @@ impl ManagedAcpSession {
                 .or_else(|| map.get("thought_level"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            (model, thinking, serde_json::Value::Object(map.clone()).to_string())
+            (
+                model,
+                thinking,
+                serde_json::Value::Object(map.clone()).to_string(),
+            )
         };
         self.store.update_conversation_config(
             &self.session_id,
@@ -1613,7 +2110,7 @@ impl ManagedAcpSession {
     /// Streaming chunks are merged per kind, tool calls keep their final
     /// merged update as metadata, so a reload renders the same transcript
     /// without replaying thousands of WebSocket frames.
-    fn flush_turn(&self) {
+    fn flush_turn(&self, interrupted: bool) {
         let start = *self.turn_start.lock().unwrap();
         let updates: Vec<serde_json::Value> = {
             let all = self.all_updates.lock().unwrap();
@@ -1624,7 +2121,22 @@ impl ManagedAcpSession {
         };
 
         for (index, (kind, text, meta)) in turn_rows(&updates).iter().enumerate() {
-            let id = format!("m{}-{}-{}", start, index, kind);
+            let id = format!("m{}-{}-{}", self.turn_id.lock().unwrap(), index, kind);
+            let meta = if interrupted && kind == "tool" {
+                meta.as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .map(|mut tool| {
+                        if matches!(
+                            tool.get("status").and_then(|v| v.as_str()),
+                            None | Some("pending" | "in_progress")
+                        ) {
+                            tool["status"] = serde_json::json!("failed");
+                        }
+                        tool.to_string()
+                    })
+            } else {
+                meta.clone()
+            };
             self.store
                 .add_chat_message(&id, &self.session_id, kind, text, meta.as_deref());
         }
@@ -1635,6 +2147,24 @@ impl ManagedAcpSession {
         if let Some(process) = self.process.lock().await.take() {
             stop_process(process).await;
         }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        if !self.alive.load(Ordering::SeqCst) {
+            return true;
+        }
+        if !self.subscribers.lock().unwrap().is_empty() {
+            return false;
+        }
+        let limit = if *self.status.lock().unwrap() == "running" {
+            idle_grace().saturating_mul(10)
+        } else {
+            idle_grace()
+        };
+        self.idle_since
+            .lock()
+            .unwrap()
+            .is_some_and(|since| now.duration_since(since) >= limit)
     }
 }
 
@@ -1665,7 +2195,7 @@ fn keepalive_silence() -> Duration {
 }
 
 /// The grace period, overridable for tests and for hosts that want a tighter
-/// budget. A turn still in flight gets three times as long to finish.
+/// budget. A turn still in flight gets ten times as long to finish.
 fn idle_grace() -> Duration {
     std::env::var("ZC_IDLE_GRACE_SECS")
         .ok()
@@ -1679,6 +2209,14 @@ fn idle_grace() -> Duration {
 /// A `systemctl restart` briefly runs without our cleanup, which left the
 /// adapters behind; the supervisor stops them here before the process exits.
 pub async fn shutdown_all_sessions() {
+    ENGINES_SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    let engines: Vec<_> = shared_engines()
+        .lock()
+        .await
+        .drain()
+        .map(|(_, engine)| engine)
+        .collect();
+    futures_util::future::join_all(engines.iter().map(|engine| engine.shutdown())).await;
     let sessions: Vec<Arc<ManagedAcpSession>> = managed_sessions()
         .lock()
         .unwrap()
@@ -1707,35 +2245,64 @@ pub fn reap_idle_sessions() {
                     *sess.idle_since.lock().unwrap() = Some(now);
                 }
             }
-            if !sess.subscribers.lock().unwrap().is_empty() {
-                continue;
-            }
-            if !sess.alive.load(Ordering::SeqCst) {
-                stale.push((sid.clone(), sess.clone()));
-                continue;
-            }
-            let grace = idle_grace();
-            let limit = if *sess.status.lock().unwrap() == "running" {
-                // A turn that is still working keeps the old 30 minute budget
-                // even if the browser went away; an idle thread gets 3.
-                grace.saturating_mul(10)
-            } else {
-                grace
-            };
-            let idle_for = sess
-                .idle_since
-                .lock()
-                .unwrap()
-                .map(|since| now.duration_since(since));
-            if idle_for.is_some_and(|idle| idle >= limit) {
+            if sess.expired(now) {
                 stale.push((sid.clone(), sess.clone()));
             }
         }
     }
     for (sid, sess) in stale {
-        managed_sessions().lock().unwrap().remove(&sid);
-        tokio::spawn(async move { sess.kill_process().await });
+        tokio::spawn(async move {
+            let lock = startup_lock(&format!("session:{sid}"));
+            let _guard = lock.lock().await;
+            // Reattachment may have happened since the sweep selected it.
+            let removed = {
+                let mut sessions = managed_sessions().lock().unwrap();
+                if sessions
+                    .get(&sid)
+                    .is_some_and(|current| Arc::ptr_eq(current, &sess))
+                    && sess.expired(Instant::now())
+                {
+                    sessions.remove(&sid);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                sess.kill_process().await;
+            }
+        });
     }
+    tokio::spawn(async {
+        let stale = {
+            let mut engines = shared_engines().lock().await;
+            let keys: Vec<_> = engines
+                .iter()
+                .filter_map(|(key, engine)| {
+                    let _lifecycle = engine.lifecycle.try_lock().ok()?;
+                    let router = engine.router.lock().unwrap();
+                    let empty = router.sessions.is_empty() && !router.creating;
+                    if empty
+                        && (!engine.alive.load(Ordering::SeqCst)
+                            || engine.last_used.lock().unwrap().elapsed() >= idle_grace())
+                    {
+                        engine.accepting.store(false, Ordering::SeqCst);
+                        Some(key.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mut stale = Vec::new();
+            for key in keys {
+                if let Some(engine) = engines.remove(&key) {
+                    stale.push(engine);
+                }
+            }
+            stale
+        };
+        futures_util::future::join_all(stale.iter().map(|engine| engine.shutdown())).await;
+    });
 }
 
 async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -1754,7 +2321,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
     let mut current_session: Option<Arc<ManagedAcpSession>> = None;
 
     while let Some(Ok(Message::Text(raw))) = ws_receiver.next().await {
-        let Ok(msg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(&raw) else {
             let _ = tx.send(
                 serde_json::json!({ "type": "error", "message": "Invalid JSON message" })
                     .to_string(),
@@ -1762,6 +2329,25 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
             continue;
         };
 
+        // Restore app-owned connection selection even for clients that only send a thread id.
+        if msg["type"] == "resume" {
+            if let Some(saved) = msg
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .and_then(|id| state.store.get_conversation(id))
+            {
+                let mut config = saved
+                    .config
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(incoming) = msg.get("config").and_then(|v| v.as_object()) {
+                    config.extend(incoming.clone());
+                }
+                msg["config"] = serde_json::Value::Object(config);
+            }
+        }
         let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
         if let Some(ref sess) = current_session {
             *sess.last_seen.lock().unwrap() = std::time::Instant::now();
@@ -1836,6 +2422,15 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 } else {
                     None
                 };
+                // Two tabs reopening the same saved chat must converge on the
+                // same live session rather than loading it twice.
+                let resume_lock = resume_sid
+                    .as_ref()
+                    .map(|sid| startup_lock(&format!("session:{sid}")));
+                let _resuming = match &resume_lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
 
                 let Some(ws) = state.workspaces.get(&ws_id) else {
                     let _ = tx.send(
@@ -1863,11 +2458,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         serde_json::json!({ "type": "status", "status": "running", "provider": "simulate" })
                             .to_string(),
                     );
-                    let sim_text = format!(
-                        "[simulated] {}\n\nWorkspace: `{}`",
-                        prompt.trim(),
-                        ws.path
-                    );
+                    let sim_text =
+                        format!("[simulated] {}\n\nWorkspace: `{}`", prompt.trim(), ws.path);
                     let _ = tx.send(
                         serde_json::json!({
                             "type": "update",
@@ -1908,7 +2500,37 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
 
-                let (cmd_name, args, extra_env) = resolve_provider_command(&provider);
+                let (cmd_name, args, mut extra_env) = resolve_provider_command(&provider);
+                let llm_provider = msg
+                    .get("config")
+                    .and_then(|c| c.get("__llm_provider"))
+                    .and_then(|v| v.as_str());
+                // Threads created before the registry belong to the engine's native home.
+                let llm_provider = llm_provider.or_else(|| {
+                    if msg_type == "resume" {
+                        Some("native")
+                    } else {
+                        None
+                    }
+                });
+                let selected_provider = match state.providers.resolve(llm_provider) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ =
+                            tx.send(serde_json::json!({"type":"error","message":e}).to_string());
+                        continue;
+                    }
+                };
+                if let Some(p) = &selected_provider {
+                    match p.engine_env(&state.data_dir, &provider, None) {
+                        Ok(vars) => extra_env.extend(vars),
+                        Err(e) => {
+                            let _ = tx
+                                .send(serde_json::json!({"type":"error","message":e}).to_string());
+                            continue;
+                        }
+                    }
+                }
                 let _ = tx.send(
                     serde_json::json!({
                         "type": "status",
@@ -1930,17 +2552,64 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 };
 
                 let hub = SessionHub::new(conn_id, tx.clone());
-                let spawned = if acp_backend() == "sdk" {
-                    spawn_sdk_agent(&cmd_name, &args, &ws.path, &extra_env, &hub).await
-                } else {
-                    spawn_legacy_agent(&cmd_name, &args, &ws.path, &extra_env, &hub)
-                };
-                let (handle, process, pid) = match spawned {
-                    Ok(spawned) => spawned,
+                hub.replaying.store(resume_sid.is_some(), Ordering::SeqCst);
+                let opened: Result<_, String> = async {
+                    if acp_backend() == "sdk" {
+                        let key = format!(
+                            "{}:{:x}",
+                            engine_key(&provider, &cmd_name, &args, &ws.path, &extra_env),
+                            Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
+                        );
+                        let engine =
+                            shared_engine(key, &cmd_name, &args, &ws.path, &extra_env).await?;
+                        let (res, process) = engine
+                            .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers)
+                            .await?;
+                        let handle = AcpHandle {
+                            inner: AcpHandleInner::Sdk(engine.client.clone()),
+                        };
+                        Ok((res, handle, process, None))
+                    } else {
+                        let (handle, process, pid) =
+                            spawn_legacy_agent(&cmd_name, &args, &ws.path, &extra_env, &hub)?;
+                        let result = async {
+                            handle.call_within("initialize", serde_json::json!({
+                                "protocolVersion": 1, "clientCapabilities": client_capabilities(),
+                                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" },
+                            }), Duration::from_secs(30)).await?;
+                            if let Some(sid) = &resume_sid {
+                                handle.call_within("session/load", serde_json::json!({
+                                    "sessionId": sid, "cwd": ws.path, "mcpServers": mcp_servers,
+                                }), Duration::from_secs(60)).await
+                            } else {
+                                handle
+                                    .call_within(
+                                        "session/new",
+                                        serde_json::json!({
+                                            "cwd": ws.path, "mcpServers": mcp_servers,
+                                        }),
+                                        Duration::from_secs(60),
+                                    )
+                                    .await
+                            }
+                        }
+                        .await;
+                        match result {
+                            Ok(res) => Ok((res, handle, process, pid)),
+                            Err(err) => {
+                                stop_process(process).await;
+                                Err(err)
+                            }
+                        }
+                    }
+                }
+                .await;
+                hub.replaying.store(false, Ordering::SeqCst);
+                let (res, handle, process, pid) = match opened {
+                    Ok(opened) => opened,
                     Err(message) => {
                         let _ = tx.send(
-                            serde_json::json!({ "type": "error", "message": message })
-                                .to_string(),
+                            serde_json::json!({ "type": "error", "message": message }).to_string(),
                         );
                         continue;
                     }
@@ -1949,230 +2618,195 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     subscribers,
                     all_updates,
                     replayed,
-                    replaying,
                     alive: alive_flag,
                     pending_permissions,
+                    ..
                 } = hub;
-                if let Err(err) = handle
-                    .call_within(
-                        "initialize",
-                        serde_json::json!({
-                            "protocolVersion": 1,
-                            "clientCapabilities": client_capabilities(),
-                            "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
-                        }),
-                        Duration::from_secs(30),
-                    )
-                    .await
                 {
-                    stop_process(process).await;
-                    let _ = tx.send(
-                        serde_json::json!({
-                            "type": "error",
-                            "message": format!("The agent did not start: {err}"),
-                        })
-                        .to_string(),
+                    let sid = resume_sid.clone().unwrap_or_else(|| {
+                        res.get("sessionId")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("session-1")
+                            .to_string()
+                    });
+
+                    // A thread whose first turn never finished has no rows
+                    // in SQLite, so its replayed updates are all we have.
+                    if resume_sid.is_some() && state.store.get_chat_messages(&sid).is_empty() {
+                        let buffered = replayed.lock().unwrap().clone();
+                        if !buffered.is_empty() {
+                            *all_updates.lock().unwrap() = buffered;
+                        }
+                    }
+
+                    let config_options = normalize_config_options(res.get("configOptions"));
+                    let models = normalize_models(res.get("models"));
+
+                    let mut initial_cfg = msg
+                        .get("config")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    initial_cfg.insert(
+                        "__llm_provider".into(),
+                        serde_json::json!(selected_provider
+                            .as_ref()
+                            .map(|p| p.id.as_str())
+                            .unwrap_or("native")),
                     );
-                    continue;
-                }
+                    let internal_cfg = initial_cfg
+                        .iter()
+                        .filter(|(k, _)| k.starts_with("__"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    let initial_cfg = Some(initial_cfg);
+                    let initial_model = initial_cfg
+                        .as_ref()
+                        .and_then(|c| c.get("model").or_else(|| c.get("model_id")))
+                        .and_then(|v| v.as_str());
+                    let initial_thinking = initial_cfg
+                        .as_ref()
+                        .and_then(|c| {
+                            c.get("reasoning_effort")
+                                .or_else(|| c.get("thinking"))
+                                .or_else(|| c.get("thought_level"))
+                        })
+                        .and_then(|v| v.as_str());
+                    let initial_cfg_json = initial_cfg
+                        .as_ref()
+                        .map(|c| serde_json::Value::Object(c.clone()).to_string());
+                    let cfg_opts_json = serde_json::to_string(&config_options).ok();
+                    let models_json = serde_json::to_string(&models).ok();
 
-                // Drop the replayed history instead of streaming it; the same
-                // messages are already persisted.
-                replaying.store(resume_sid.is_some(), Ordering::SeqCst);
-                let session_res = if let Some(ref sid_to_load) = resume_sid {
-                    handle
-                        .call_within(
-                            "session/load",
-                            serde_json::json!({
-                                "sessionId": sid_to_load,
-                                "cwd": ws.path,
-                                "mcpServers": mcp_servers,
-                            }),
-                            Duration::from_secs(60),
-                        )
-                        .await
-                } else {
-                    handle
-                        .call_within(
-                            "session/new",
-                            serde_json::json!({
-                                "cwd": ws.path,
-                                "mcpServers": mcp_servers,
-                            }),
-                            Duration::from_secs(60),
-                        )
-                        .await
-                };
-                replaying.store(false, Ordering::SeqCst);
+                    state.store.upsert_conversation(
+                        &sid,
+                        &ws_id,
+                        "",
+                        &provider,
+                        initial_model,
+                        initial_thinking,
+                        initial_cfg_json.as_deref(),
+                        cfg_opts_json.as_deref(),
+                        models_json.as_deref(),
+                        "idle",
+                    );
 
-                match session_res {
-                    Ok(res) => {
-                        let sid = resume_sid.clone().unwrap_or_else(|| {
-                            res.get("sessionId")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("session-1")
-                                .to_string()
-                        });
-
-                        // A thread whose first turn never finished has no rows
-                        // in SQLite, so its replayed updates are all we have.
-                        if resume_sid.is_some()
-                            && state.store.get_chat_messages(&sid).is_empty()
-                        {
-                            let buffered = replayed.lock().unwrap().clone();
-                            if !buffered.is_empty() {
-                                *all_updates.lock().unwrap() = buffered;
-                            }
-                        }
-
-                        let config_options = normalize_config_options(res.get("configOptions"));
-                        let models = normalize_models(res.get("models"));
-
-                        let initial_cfg: Option<serde_json::Map<String, serde_json::Value>> =
-                            msg.get("config").and_then(|v| v.as_object()).cloned();
-                        let initial_model = initial_cfg
-                            .as_ref()
-                            .and_then(|c| c.get("model").or_else(|| c.get("model_id")))
-                            .and_then(|v| v.as_str());
-                        let initial_thinking = initial_cfg
-                            .as_ref()
-                            .and_then(|c| {
-                                c.get("reasoning_effort")
-                                    .or_else(|| c.get("thinking"))
-                                    .or_else(|| c.get("thought_level"))
-                            })
-                            .and_then(|v| v.as_str());
-                        let initial_cfg_json = initial_cfg
-                            .as_ref()
-                            .map(|c| serde_json::Value::Object(c.clone()).to_string());
-                        let cfg_opts_json = serde_json::to_string(&config_options).ok();
-                        let models_json = serde_json::to_string(&models).ok();
-
-                        state.store.upsert_conversation(
-                            &sid,
-                            &ws_id,
-                            "",
-                            &provider,
-                            initial_model,
-                            initial_thinking,
-                            initial_cfg_json.as_deref(),
-                            cfg_opts_json.as_deref(),
-                            models_json.as_deref(),
-                            "idle",
-                        );
-
-                        let managed = Arc::new(ManagedAcpSession {
-                            session_id: sid.clone(),
-                            workspace_id: ws_id,
-                            provider: provider.clone(),
-                            pid,
-                            handle,
-                            process: tokio::sync::Mutex::new(Some(process)),
-                            subscribers,
-                            all_updates,
-                            config_options: Mutex::new(config_options.clone()),
-                            models: Mutex::new(models.clone()),
-                            status: Mutex::new("idle".to_string()),
-                            last_stop_reason: Mutex::new(if resume_sid.is_some() {
-                                Some("resumed".to_string())
-                            } else {
-                                None
-                            }),
-                            alive: alive_flag,
-                            store: state.store.clone(),
-                            // Start empty: this map records the values the
-                            // adapter has *accepted*. Seeding it with the
-                            // caller's selection made `apply_config` treat
-                            // every value as live and skip `set_config_option`,
-                            // so a fresh session silently ran on the agent's
-                            // own default model.
-                            config_map: Mutex::new(serde_json::Map::new()),
-                            turn_start: Mutex::new(0),
-                            idle_since: Mutex::new(None),
-                            last_seen: Mutex::new(std::time::Instant::now()),
-                            saw_ping: AtomicBool::new(false),
-                            pending_permissions,
-                        });
-
-                        managed_sessions()
-                            .lock()
-                            .unwrap()
-                            .insert(sid.clone(), managed.clone());
-
-                        managed.broadcast(&serde_json::json!({
-                            "type": "status",
-                            "status": "ready",
-                            "provider": provider,
-                            "sessionId": sid,
-                            "pid": pid,
-                        }));
-
-                        // Apply the caller's saved selection before advertising
-                        // anything: a reopened thread must keep the model and
-                        // thinking level it was running, not the adapter default.
-                        if let Some(cfg_obj) = msg.get("config").and_then(|v| v.as_object()) {
-                            managed.apply_config(cfg_obj).await;
-                        }
-
-                        let advertised = managed.advertised_config();
-                        if !advertised.is_empty() || !models.is_empty() {
-                            managed.broadcast(&serde_json::json!({
-                                "type": "config",
-                                "configOptions": advertised,
-                                "models": models,
-                            }));
-                        }
-
-                        if msg_type == "start" {
-                            let text = msg.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                            if !text.is_empty() {
-                                if managed.provider == "codex"
-                                    && state.store.conversation_is_unnamed(&managed.session_id)
-                                {
-                                    name_conversation(&managed.handle, &managed.session_id, text)
-                                        .await;
-                                }
-                                let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-                                state.store.add_chat_message(&msg_id, &managed.session_id, "user", text, None);
-                            }
-                            let blocks = build_prompt_blocks(&msg, "prompt");
-                            let has_prompt = msg
-                                .get("prompt")
-                                .and_then(|v| v.as_str())
-                                .map(|s| !s.trim().is_empty())
-                                .unwrap_or(false)
-                                || msg
-                                    .get("attachments")
-                                    .and_then(|v| v.as_array())
-                                    .map(|a| !a.is_empty())
-                                    .unwrap_or(false);
-                            if has_prompt {
-                                let sess_turn = managed.clone();
-                                tokio::spawn(async move {
-                                    sess_turn.run_prompt(blocks).await;
-                                });
-                            } else {
-                                managed.broadcast(
-                                    &serde_json::json!({ "type": "status", "status": "idle" }),
-                                );
-                            }
+                    let managed = Arc::new(ManagedAcpSession {
+                        session_id: sid.clone(),
+                        workspace_id: ws_id,
+                        provider: provider.clone(),
+                        pid,
+                        handle,
+                        process: tokio::sync::Mutex::new(Some(process)),
+                        subscribers,
+                        all_updates,
+                        config_options: Mutex::new(config_options.clone()),
+                        models: Mutex::new(models.clone()),
+                        status: Mutex::new("idle".to_string()),
+                        last_stop_reason: Mutex::new(if resume_sid.is_some() {
+                            Some("resumed".to_string())
                         } else {
-                            managed.broadcast(
-                                &serde_json::json!({ "type": "done", "stopReason": "resumed" }),
+                            None
+                        }),
+                        alive: alive_flag,
+                        store: state.store.clone(),
+                        // Start empty: this map records the values the
+                        // adapter has *accepted*. Seeding it with the
+                        // caller's selection made `apply_config` treat
+                        // every value as live and skip `set_config_option`,
+                        // so a fresh session silently ran on the agent's
+                        // own default model.
+                        config_map: Mutex::new(internal_cfg),
+                        turn_start: Mutex::new(0),
+                        turn_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
+                        idle_since: Mutex::new(None),
+                        last_seen: Mutex::new(std::time::Instant::now()),
+                        saw_ping: AtomicBool::new(false),
+                        pending_permissions,
+                    });
+
+                    managed_sessions()
+                        .lock()
+                        .unwrap()
+                        .insert(sid.clone(), managed.clone());
+
+                    managed.broadcast(&serde_json::json!({
+                        "type": "status",
+                        "status": "ready",
+                        "provider": provider,
+                        "sessionId": sid,
+                        "pid": pid,
+                    }));
+
+                    // Apply the caller's saved selection before advertising
+                    // anything: a reopened thread must keep the model and
+                    // thinking level it was running, not the adapter default.
+                    if let Some(cfg_obj) = msg.get("config").and_then(|v| v.as_object()) {
+                        managed.apply_config(cfg_obj).await;
+                    }
+
+                    let advertised = managed.advertised_config();
+                    if !advertised.is_empty() || !models.is_empty() {
+                        managed.broadcast(&serde_json::json!({
+                            "type": "config",
+                            "configOptions": advertised,
+                            "models": models,
+                        }));
+                    }
+
+                    if msg_type == "start" {
+                        let text = msg.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                        if !text.is_empty() {
+                            if managed.provider == "codex"
+                                && state.store.conversation_is_unnamed(&managed.session_id)
+                            {
+                                name_conversation(&managed.handle, &managed.session_id, text).await;
+                            }
+                            let msg_id = format!(
+                                "user-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap()
+                                    .as_nanos()
                             );
+                            state.store.add_chat_message(
+                                &msg_id,
+                                &managed.session_id,
+                                "user",
+                                text,
+                                None,
+                            );
+                        }
+                        let blocks = build_prompt_blocks(&msg, "prompt");
+                        let has_prompt = msg
+                            .get("prompt")
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false)
+                            || msg
+                                .get("attachments")
+                                .and_then(|v| v.as_array())
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                        if has_prompt {
+                            let sess_turn = managed.clone();
+                            tokio::spawn(async move {
+                                sess_turn.run_prompt(blocks).await;
+                            });
+                        } else {
                             managed.broadcast(
                                 &serde_json::json!({ "type": "status", "status": "idle" }),
                             );
                         }
-
-                        current_session = Some(managed);
-                    }
-                    Err(err) => {
-                        stop_process(process).await;
-                        let _ = tx.send(
-                            serde_json::json!({ "type": "error", "message": err }).to_string(),
+                    } else {
+                        managed.broadcast(
+                            &serde_json::json!({ "type": "done", "stopReason": "resumed" }),
                         );
+                        managed
+                            .broadcast(&serde_json::json!({ "type": "status", "status": "idle" }));
                     }
+
+                    current_session = Some(managed);
                 }
             }
             "message" => {
@@ -2184,8 +2818,16 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         {
                             name_conversation(&sess.handle, &sess.session_id, text).await;
                         }
-                        let msg_id = format!("user-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-                        state.store.add_chat_message(&msg_id, &sess.session_id, "user", text, None);
+                        let msg_id = format!(
+                            "user-{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_nanos()
+                        );
+                        state
+                            .store
+                            .add_chat_message(&msg_id, &sess.session_id, "user", text, None);
                     }
                     let blocks = build_prompt_blocks(&msg, "text");
                     let sess_turn = sess.clone();
@@ -2238,11 +2880,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let value = msg
-                        .get("value")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null);
-                    if !config_id.is_empty() && !value.is_null() {
+                    let value = msg.get("value").cloned().unwrap_or(serde_json::Value::Null);
+                    if !config_id.is_empty() && !config_id.starts_with("__") && !value.is_null() {
                         let sess_cfg = sess.clone();
                         tokio::spawn(async move {
                             if let Ok(res) = sess_cfg
@@ -2277,16 +2916,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 // The browser answered a `permission_request`. Until now the
                 // agent is blocked, so an unknown id means it already expired.
                 if let Some(ref sess) = current_session {
-                    let request_id = msg
-                        .get("requestId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
+                    let request_id = msg.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
                     let option_id = msg.get("optionId").and_then(|v| v.as_str());
-                    let pending = sess
-                        .pending_permissions
-                        .lock()
-                        .unwrap()
-                        .remove(request_id);
+                    let pending = sess.pending_permissions.lock().unwrap().remove(request_id);
                     if let Some(pending) = pending {
                         match option_id {
                             Some(option) => pending.select(option),
@@ -2307,7 +2939,17 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
             }
             "close" => {
                 if let Some(sess) = current_session.take() {
-                    managed_sessions().lock().unwrap().remove(&sess.session_id);
+                    let lock = startup_lock(&format!("session:{}", sess.session_id));
+                    let _guard = lock.lock().await;
+                    {
+                        let mut sessions = managed_sessions().lock().unwrap();
+                        if sessions
+                            .get(&sess.session_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &sess))
+                        {
+                            sessions.remove(&sess.session_id);
+                        }
+                    }
                     sess.kill_process().await;
                 }
                 let _ = tx.send(serde_json::json!({ "type": "closed" }).to_string());
@@ -2355,7 +2997,128 @@ pub async fn delete_chat_conversation(
 
 #[cfg(test)]
 mod tests {
-    use super::turn_rows;
+    use super::{agent_failure_message, rpc_error_message, turn_rows};
+
+    #[test]
+    fn shared_engine_routes_updates_and_replay_by_session_id() {
+        use super::*;
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let a = SessionHub::new(1, tx_a);
+        let b = SessionHub::new(2, tx_b);
+        b.replaying.store(true, Ordering::SeqCst);
+        let mut router = EngineRouter::default();
+        router.bind("a", a.clone());
+        router.creating = true;
+        router.update(
+            &serde_json::json!({ "sessionId": "b", "update": chunk("agent_message_chunk", "B") }),
+        );
+        router.update(
+            &serde_json::json!({ "sessionId": "a", "update": chunk("agent_message_chunk", "A") }),
+        );
+        router.update(&serde_json::json!({ "update": chunk("agent_message_chunk", "no owner") }));
+        router.bind("b", b.clone());
+        router.creating = false;
+        assert!(rx_a.try_recv().unwrap().contains("\"text\":\"A\""));
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+        assert_eq!(b.replayed.lock().unwrap()[0]["content"]["text"], "B");
+        b.replaying.store(false, Ordering::SeqCst);
+        router.update(&serde_json::json!({ "sessionId": "b", "update": chunk("agent_message_chunk", "B live") }));
+        assert!(rx_b.try_recv().unwrap().contains("B live"));
+        assert!(rx_a.try_recv().is_err());
+        router.sessions.remove("a");
+        router.update(&serde_json::json!({ "sessionId": "a", "update": chunk("agent_message_chunk", "late") }));
+        assert!(rx_a.try_recv().is_err());
+        router.exited("test engine crash");
+        assert!(!b.alive.load(Ordering::SeqCst));
+        assert!(rx_b.try_recv().unwrap().contains("test engine crash"));
+    }
+
+    #[test]
+    fn shared_engine_key_is_stable_and_isolates_workspace_and_credentials() {
+        use super::*;
+        let args = vec!["acp".to_string()];
+        let env = HashMap::from([
+            ("KEY".into(), "secret".into()),
+            ("MODE".into(), "shared".into()),
+        ]);
+        let reversed = HashMap::from([
+            ("MODE".into(), "shared".into()),
+            ("KEY".into(), "secret".into()),
+        ]);
+        let key = engine_key("agy", "agy", &args, "/workspace/a", &env);
+        assert_eq!(
+            key,
+            engine_key("agy", "agy", &args, "/workspace/a", &reversed)
+        );
+        assert!(!key.contains("secret"));
+        assert_ne!(key, engine_key("agy", "agy", &args, "/workspace/b", &env));
+        let mut rotated = env.clone();
+        rotated.insert("KEY".into(), "rotated".into());
+        assert_ne!(
+            key,
+            engine_key("agy", "agy", &args, "/workspace/a", &rotated)
+        );
+        assert_ne!(key, engine_key("codex", "agy", &args, "/workspace/a", &env));
+    }
+
+    #[tokio::test]
+    async fn shared_permissions_stay_with_their_chat_and_unknown_sessions_are_cancelled() {
+        use super::*;
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let (reply, mut replies) = mpsc::unbounded_channel();
+        let a = SessionHub::new(1, tx_a);
+        let b = SessionHub::new(2, tx_b);
+        let mut router = EngineRouter::default();
+        router.bind("a", a.clone());
+        router.bind("b", b.clone());
+        for (sid, rpc_id) in [("a", 10), ("b", 20), ("unknown", 30)] {
+            router.permission(
+                &serde_json::json!({ "sessionId": sid, "options": [] }),
+                PendingPermission::Legacy {
+                    rpc_id,
+                    reply: reply.clone(),
+                },
+            );
+        }
+        let req_a: serde_json::Value = serde_json::from_str(&rx_a.try_recv().unwrap()).unwrap();
+        let req_b: serde_json::Value = serde_json::from_str(&rx_b.try_recv().unwrap()).unwrap();
+        assert_ne!(req_a["requestId"], req_b["requestId"]);
+        assert_eq!(
+            a.pending_permissions
+                .lock()
+                .unwrap()
+                .get(req_a["requestId"].as_str().unwrap())
+                .unwrap()
+                .payload,
+            req_a
+        );
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+        a.pending_permissions
+            .lock()
+            .unwrap()
+            .remove(req_a["requestId"].as_str().unwrap())
+            .unwrap()
+            .select("allow");
+        b.pending_permissions
+            .lock()
+            .unwrap()
+            .remove(req_b["requestId"].as_str().unwrap())
+            .unwrap()
+            .cancel();
+        let responses: Vec<serde_json::Value> = (0..3)
+            .map(|_| serde_json::from_str(&replies.try_recv().unwrap()).unwrap())
+            .collect();
+        assert_eq!(responses[0]["id"], 30);
+        assert_eq!(responses[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(responses[1]["id"], 10);
+        assert_eq!(responses[1]["result"]["outcome"]["optionId"], "allow");
+        assert_eq!(responses[2]["id"], 20);
+        assert_eq!(responses[2]["result"]["outcome"]["outcome"], "cancelled");
+    }
 
     fn model_option(model: &str, choices: &[&str]) -> Vec<serde_json::Value> {
         vec![serde_json::json!({
@@ -2464,5 +3227,36 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0, "agent");
         assert_eq!(rows[0].1, "Hello world");
+    }
+
+    #[test]
+    fn provider_transport_errors_fail_the_agent_step() {
+        let response = "unexpected status 503 Service Unavailable: No active account has available quota for this model\nurl: https://llm.boltpixel.com/v1/responses";
+        let error = agent_failure_message(response, "end_turn").expect("provider error");
+        assert!(error.contains("503 Service Unavailable"));
+        assert!(agent_failure_message("PONG", "end_turn").is_none());
+        assert!(agent_failure_message("PONG", "error").is_some());
+        assert!(agent_failure_message(
+            "The tool said: unexpected status 503 but this is quoted model output",
+            "end_turn"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rpc_errors_keep_provider_diagnostics() {
+        let response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "error": {
+                "code": -32000,
+                "message": "Model rejected the request",
+                "data": { "status": 403, "model": "gpt-6.1-sol" }
+            }
+        });
+        let error = rpc_error_message(&response).expect("RPC error");
+        assert!(error.contains("Model rejected the request"));
+        assert!(error.contains("code -32000"));
+        assert!(error.contains("\"status\":403"));
     }
 }

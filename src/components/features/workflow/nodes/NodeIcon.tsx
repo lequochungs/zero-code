@@ -1,6 +1,8 @@
 import React from "react";
 import {
   Bot,
+  FolderGit2,
+  GitFork,
   GitBranch,
   Play,
   Zap,
@@ -77,6 +79,10 @@ export function NodeIcon({
 
   // Node type icons
   switch (type) {
+    case "workspace":
+      return <FolderGit2 className={className} />;
+    case "worktree":
+      return <GitFork className={className} />;
     case "llm":
       return <Brain className={className} />;
     case "wait":

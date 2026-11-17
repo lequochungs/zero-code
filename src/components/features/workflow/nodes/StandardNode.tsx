@@ -15,6 +15,15 @@ interface NodeVisualMeta {
 
 function getNodeVisualMeta(type: string): NodeVisualMeta {
   switch (type) {
+    case "workspace":
+    case "worktree":
+      return {
+        category: type,
+        categoryLabel: type.toUpperCase(),
+        gradient: "from-teal-500 to-cyan-600",
+        borderColor: "group-hover:border-teal-500/50",
+        glowColor: "rgba(20,184,166,0.2)",
+      };
     case "trigger":
       return {
         category: "trigger",
@@ -141,7 +150,11 @@ export function StandardNode(props: NodeProps) {
   let subtitle = "";
   const chips: { label: string; value: string }[] = [];
 
-  if (node.type === "subflow") {
+  if (node.type === "workspace") {
+    subtitle = node.repository || "Select repository";
+  } else if (node.type === "worktree") {
+    subtitle = `Isolate from ${node.workspace_from || "Workspace node"}`;
+  } else if (node.type === "subflow") {
     subtitle = `Run: ${node.workflow_id} (v${node.version || "latest"})`;
   } else if (node.type === "wait") {
     subtitle = node.duration
@@ -177,7 +190,19 @@ export function StandardNode(props: NodeProps) {
     subtitle = "Evaluate Condition";
     chips.push({ label: "expr", value: node.expr });
   } else if (node.type === "agent") {
-    subtitle = `Provider: ${node.provider || "codex"}`;
+    subtitle = `${node.provider || "codex"} engine`;
+    const modelLabel = [node.llm_provider, node.model]
+      .filter(Boolean)
+      .join(" · ");
+    if (modelLabel) {
+      chips.push({ label: "model", value: modelLabel });
+    }
+    chips.push({
+      label: "dir",
+      value: node.workspace_from
+        ? `linked:${node.workspace_from}`
+        : "app workspace",
+    });
     if (node.prompt) {
       chips.push({ label: "prompt", value: node.prompt.slice(0, 50) });
     }
@@ -221,7 +246,7 @@ export function StandardNode(props: NodeProps) {
   if (isCompact) {
     return (
       <div
-        className={`group relative flex items-center gap-2.5 rounded-2xl border bg-neutral-900/95 px-3 py-2 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 cursor-pointer ${
+        className={`group relative flex w-[184px] min-w-[184px] max-w-[184px] items-center gap-2.5 rounded-2xl border bg-neutral-900/95 px-3 py-2 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 cursor-pointer ${
           props.selected
             ? "border-sky-400 ring-2 ring-sky-400/50 scale-105 shadow-2xl"
             : `border-neutral-800 ${meta.borderColor} hover:scale-102`

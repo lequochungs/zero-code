@@ -4,6 +4,7 @@ import type {
 } from "../core/agent-protocol.ts";
 import type { AgentNode } from "../core/types.ts";
 import { AcpClient, type AcpPermissionOption } from "./acp/client.ts";
+import { registeredProvider } from "./provider-registry.ts";
 import { resolveAcpProvider } from "./acp/providers.ts";
 import type { ActionContext } from "./connectors/types.ts";
 import { resolveCuaMcpServer } from "./cua/container.ts";
@@ -72,6 +73,8 @@ export async function executeAgentStep(
 
   const provider = resolveAcpProvider(
     (node.provider ?? "codex") as AgentProviderId,
+    node.llm_provider,
+    node.model,
   );
   if (!provider) {
     return {
@@ -127,6 +130,20 @@ export async function executeAgentStep(
       },
     });
 
+    const desired =
+      node.model || registeredProvider(node.llm_provider)?.default_model;
+    if (desired) {
+      const target =
+        client.modelOptions.find(
+          (m) => m.modelId === desired || m.name === desired,
+        )?.modelId ??
+        client.configOptions
+          .find((o) => o.id === "model")
+          ?.options.find((o) => o.value === desired || o.name === desired)
+          ?.value ??
+        desired;
+      await client.setConfigOption("model", target);
+    }
     const { stopReason } = await client.prompt(renderedPrompt);
     const summary = summarise(text) || `Agent turn finished (${stopReason})`;
 

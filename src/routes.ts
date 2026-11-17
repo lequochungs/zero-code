@@ -9,6 +9,7 @@ export default [
   route("login", "routes/login.tsx"),
   layout("routes/root-layout.tsx", [
     index("routes/index-home.tsx"),
+    route("settings/providers", "routes/providers.tsx"),
     route("chat", "routes/chat.tsx"),
     route("workflows", "routes/workflows-list.tsx"),
     route("workflows/:workflowId", "routes/workflow-editor.tsx"),

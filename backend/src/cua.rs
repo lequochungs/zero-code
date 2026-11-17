@@ -5,8 +5,8 @@ use axum::{
     Json,
 };
 use base64::{
-    Engine as _,
     engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+    Engine as _,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -670,8 +670,8 @@ pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContaine
                 .and_then(|c| c.get("Labels"))
             {
                 let managed = labels.get(MANAGED_LABEL).and_then(|v| v.as_str()) == Some("1");
-                let drv = labels.get(DRIVER_LABEL).and_then(|v| v.as_str())
-                    == Some(CUA_DRIVER_VERSION);
+                let drv =
+                    labels.get(DRIVER_LABEL).and_then(|v| v.as_str()) == Some(CUA_DRIVER_VERSION);
                 status.image = managed && drv;
             }
         }
@@ -801,9 +801,7 @@ pub async fn execute_cua_action(
         }
         "run" | "start" => {
             if !before.image {
-                return Err(
-                    "Prepare the TryCua desktop image first (action: 'pull').".to_string(),
-                );
+                return Err("Prepare the TryCua desktop image first (action: 'pull').".to_string());
             }
             if before.container != "missing" {
                 let rm_args = vec![

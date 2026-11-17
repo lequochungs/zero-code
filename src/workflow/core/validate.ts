@@ -89,6 +89,36 @@ export function validateWorkflow(workflow: Workflow): ValidationResult {
       adj.get(edge.from)?.push(edge.to);
     }
   }
+  const addPathEdges = (owner: WorkflowNode, path: string[]) => {
+    if (path.length === 0) return;
+    for (let index = 0; index < path.length; index += 1) {
+      const nodeId = path[index];
+      if (!nodeMap.has(nodeId)) {
+        errors.push({
+          rule: "valid_node_path",
+          message: `Node path in "${owner.id}" references missing node "${nodeId}"`,
+          nodeId: owner.id,
+        });
+        continue;
+      }
+      const from = index === 0 ? owner.id : path[index - 1];
+      if (from === nodeId) {
+        errors.push({
+          rule: "valid_node_path",
+          message: `Node path in "${owner.id}" cannot execute itself`,
+          nodeId: owner.id,
+        });
+      } else {
+        adj.get(from)?.push(nodeId);
+      }
+    }
+  };
+  for (const node of nodes) {
+    if (node.type === "loop") addPathEdges(node, node.body ?? []);
+    if (node.type === "parallel") {
+      for (const branch of node.branches ?? []) addPathEdges(node, branch);
+    }
+  }
 
   const visited = new Set<string>();
   const inStack = new Set<string>();
@@ -158,8 +188,96 @@ export function validateWorkflow(workflow: Workflow): ValidationResult {
     }
   }
 
+  // Workspace references must be typed and upstream on every path to the consumer.
+  for (const node of nodes) {
+    if (
+      node.type === "workspace" &&
+      (!node.workspace_id || !node.repository?.trim())
+    ) {
+      errors.push({
+        rule: "workspace_required",
+        message: `Select a registered workspace and repository for "${node.id}"`,
+        nodeId: node.id,
+      });
+    }
+    if (
+      node.type !== "worktree" &&
+      node.type !== "agent" &&
+      node.type !== "action"
+    )
+      continue;
+    const from = node.workspace_from;
+    if (!from) {
+      if (node.type === "worktree") {
+        errors.push({
+          rule: "workspace_reference",
+          message: `Select an upstream Workspace node for "${node.id}"`,
+          nodeId: node.id,
+        });
+      }
+      continue;
+    }
+    const source = nodeMap.get(from);
+    if (
+      !source ||
+      source.id === node.id ||
+      (source.type !== "workspace" &&
+        (node.type === "worktree" || source.type !== "worktree"))
+    ) {
+      errors.push({
+        rule: "workspace_reference",
+        message: `Invalid workspace reference "${from}" in "${node.id}"`,
+        nodeId: node.id,
+      });
+      continue;
+    }
+    // If consumer is reachable while excluding the reference, the reference is not guaranteed to execute.
+    if (triggers.length === 1) {
+      const pending = [triggers[0].id];
+      const reached = new Set<string>();
+      while (pending.length) {
+        const id = pending.pop()!;
+        if (id === from || reached.has(id)) continue;
+        reached.add(id);
+        pending.push(...(adj.get(id) || []));
+      }
+      if (reached.has(node.id))
+        errors.push({
+          rule: "workspace_order",
+          message: `Node "${from}" must execute before "${node.id}" on every path`,
+          nodeId: node.id,
+        });
+    }
+  }
+
   // Rule 6: Validate JSONata expressions
   for (const node of nodes) {
+    if (
+      node.type === "agent" &&
+      (!node.prompt?.trim() ||
+        (node.budget?.max_minutes !== undefined &&
+          (!Number.isInteger(node.budget.max_minutes) ||
+            node.budget.max_minutes < 1)))
+    ) {
+      errors.push({
+        rule: "agent_options",
+        nodeId: node.id,
+        message: `${node.name || node.id}: enter an agent prompt and a positive whole-number time budget.`,
+      });
+    }
+    if (
+      node.type === "llm" &&
+      node.temperature !== undefined &&
+      (!Number.isFinite(node.temperature) ||
+        node.temperature < 0 ||
+        node.temperature > 2)
+    ) {
+      errors.push({
+        rule: "llm_temperature",
+        nodeId: node.id,
+        message: `${node.name || node.id}: temperature must be between 0 and 2.`,
+      });
+    }
     if (node.type === "llm") {
       if (!node.prompt?.trim()) {
         errors.push({
@@ -220,6 +338,83 @@ export function validateWorkflow(workflow: Workflow): ValidationResult {
             path: `nodes.${node.id}.code`,
           });
         }
+      }
+    }
+
+    if (node.type === "wait") {
+      const hasDuration = Boolean(node.duration?.trim());
+      const hasUntil = Boolean(node.until?.trim());
+      if (!hasDuration && !hasUntil) {
+        errors.push({
+          rule: "wait_time_required",
+          message: `Wait node "${node.id}" requires duration or until`,
+          nodeId: node.id,
+        });
+      } else if (hasDuration && hasUntil) {
+        errors.push({
+          rule: "wait_time_ambiguous",
+          message: `Wait node "${node.id}" must use duration or until, not both`,
+          nodeId: node.id,
+        });
+      } else if (hasDuration && node.duration?.trim()) {
+        const duration = node.duration.trim();
+        if (!/^\d+(?:\.\d+)?(?:ms|s|m|h|d)?$/i.test(duration)) {
+          errors.push({
+            rule: "wait_duration",
+            message: `Wait node "${node.id}" needs a duration such as 10s, 5m, or 1h`,
+            nodeId: node.id,
+            path: `nodes.${node.id}.duration`,
+          });
+        }
+      }
+    }
+
+    if (node.type === "loop") {
+      if (!node.body?.length) {
+        errors.push({
+          rule: "loop_body_required",
+          message: `Loop node "${node.id}" needs at least one body node`,
+          nodeId: node.id,
+          path: `nodes.${node.id}.body`,
+        });
+      }
+      if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(node.as)) {
+        errors.push({
+          rule: "loop_variable",
+          message: `Loop node "${node.id}" needs a valid item variable name`,
+          nodeId: node.id,
+          path: `nodes.${node.id}.as`,
+        });
+      }
+      if (
+        node.max_iterations !== undefined &&
+        (!Number.isInteger(node.max_iterations) || node.max_iterations < 1)
+      ) {
+        errors.push({
+          rule: "loop_limit",
+          message: `Loop node "${node.id}" needs a positive whole-number iteration limit`,
+          nodeId: node.id,
+          path: `nodes.${node.id}.max_iterations`,
+        });
+      }
+    }
+
+    if (node.type === "parallel") {
+      if ((node.branches?.length ?? 0) < 2) {
+        errors.push({
+          rule: "parallel_branches",
+          message: `Parallel node "${node.id}" needs at least two branches`,
+          nodeId: node.id,
+          path: `nodes.${node.id}.branches`,
+        });
+      }
+      if (node.branches?.some((branch) => branch.length === 0)) {
+        errors.push({
+          rule: "parallel_branch_empty",
+          message: `Every branch in parallel node "${node.id}" needs at least one node`,
+          nodeId: node.id,
+          path: `nodes.${node.id}.branches`,
+        });
       }
     }
 
@@ -297,6 +492,38 @@ export function validateWorkflow(workflow: Workflow): ValidationResult {
       }
     } else if (node.type === "action") {
       const c = getConnector(node.connector);
+      const action = c?.actions.find((a) => a.id === node.action);
+      for (const param of action?.params ?? []) {
+        const value = node.with?.[param.name] ?? param.default;
+        const empty =
+          value === undefined ||
+          value === null ||
+          (typeof value === "string" && !value.trim());
+        let message =
+          param.required && empty ? `${param.label} is required` : "";
+        if (!empty && param.type === "json" && typeof value === "string") {
+          try {
+            JSON.parse(value);
+          } catch {
+            message = `${param.label} must be valid JSON`;
+          }
+        }
+        if (
+          !empty &&
+          param.type === "number" &&
+          !(typeof value === "string" && value.includes("{{")) &&
+          !Number.isFinite(Number(value))
+        ) {
+          message = `${param.label} must be a number or variable`;
+        }
+        if (message)
+          errors.push({
+            rule: "action_parameter",
+            message: `${node.name || node.id}: ${message}`,
+            nodeId: node.id,
+            path: `nodes.${node.id}.with.${param.name}`,
+          });
+      }
       if (!c) {
         errors.push({
           rule: "unknown_connector",

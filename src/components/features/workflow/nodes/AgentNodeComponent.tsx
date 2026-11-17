@@ -10,8 +10,8 @@ export function AgentNodeComponent(props: NodeProps) {
   const badge =
     data.computer_use === "container"
       ? "CUA VM"
-      : data.workspace === "worktree"
-        ? "WORKTREE"
+      : data.workspace_from
+        ? "LINKED DIR"
         : "CURRENT";
 
   return (

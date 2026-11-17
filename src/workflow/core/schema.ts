@@ -41,8 +41,8 @@ export const ConditionNodeSchema = BaseNodeSchema.extend({
 
 export const LLMNodeSchema = BaseNodeSchema.extend({
   type: z.literal("llm"),
-  provider: z.string().default("openai"),
-  model: z.string().default("gpt-4o-mini"),
+  provider: z.string().default("default"),
+  model: z.string().optional(),
   prompt: z.string().min(1, "LLM prompt is required"),
   system_prompt: z.string().optional(),
   temperature: z.number().min(0).max(2).default(0.7),
@@ -50,10 +50,24 @@ export const LLMNodeSchema = BaseNodeSchema.extend({
   output_schema: z.record(z.string(), z.unknown()).optional(),
 });
 
+export const WorkspaceNodeSchema = BaseNodeSchema.extend({
+  type: z.literal("workspace"),
+  workspace_id: z.string(),
+  repository: z.string().min(1, "Expected repository is required"),
+  base_branch: z.string().default("main"),
+});
+
+export const WorktreeNodeSchema = BaseNodeSchema.extend({
+  type: z.literal("worktree"),
+  workspace_from: z.string().min(1, "Select a Workspace node"),
+});
+
 export const AgentNodeSchema = BaseNodeSchema.extend({
   type: z.literal("agent"),
+  workspace_from: z.string().optional(),
+  llm_provider: z.string().optional(),
+  model: z.string().optional(),
   provider: z.string().default("codex"),
-  workspace: z.string().default("worktree"),
   computer_use: z.enum(["none", "container"]).optional(),
   prompt: z.string().min(1, "Agent prompt is required"),
   system_prompt: z.string().optional(),
@@ -78,6 +92,7 @@ export const SubflowNodeSchema = BaseNodeSchema.extend({
 
 export const ActionNodeSchema = BaseNodeSchema.extend({
   type: z.literal("action"),
+  workspace_from: z.string().optional(),
   connector: z.string().min(1, "Action connector is required"),
   action: z.string().min(1, "Action name is required"),
   with: z.record(z.string(), z.unknown()).optional(),
@@ -114,6 +129,7 @@ export const LoopNodeSchema = BaseNodeSchema.extend({
   over: z.string().min(1, "Loop target array (over) is required"),
   as: z.string().min(1, "Loop item variable (as) is required"),
   max_iterations: z.number().int().positive().optional(),
+  body: z.array(z.string().min(1)).min(1, "Loop body must contain a node"),
 });
 
 export const EndNodeSchema = BaseNodeSchema.extend({
@@ -124,12 +140,16 @@ export const EndNodeSchema = BaseNodeSchema.extend({
 
 export const ParallelNodeSchema = BaseNodeSchema.extend({
   type: z.literal("parallel"),
-  branches: z.array(z.array(z.string())),
+  branches: z
+    .array(z.array(z.string().min(1)).min(1, "Parallel branch cannot be empty"))
+    .min(2, "Parallel requires at least two branches"),
   join: z.enum(["all", "any"]).default("all"),
 });
 
 export const WorkflowNodeSchema = z.discriminatedUnion("type", [
   TriggerNodeSchema,
+  WorkspaceNodeSchema,
+  WorktreeNodeSchema,
   ConditionNodeSchema,
   AgentNodeSchema,
   LLMNodeSchema,

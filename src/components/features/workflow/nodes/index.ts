@@ -4,6 +4,9 @@ export { NodeIcon } from "./NodeIcon";
 export { StandardNode } from "./StandardNode";
 
 export const workflowNodeTypes = {
+  workspace: StandardNode,
+  worktree: StandardNode,
+  wait: StandardNode,
   const: StandardNode,
   code: StandardNode,
   trigger: StandardNode,

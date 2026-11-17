@@ -5,6 +5,8 @@ import {
   WORKFLOW_TEMPLATES,
   type WorkflowTemplate,
 } from "../../../../workflow/core/templates";
+import { parseToml } from "../../../../workflow/core/parse";
+import { toToml } from "../../../../workflow/core/stringify";
 import { saveWorkflow } from "../../../../workflow/client/api";
 
 interface TemplateLibraryModalProps {
@@ -27,12 +29,14 @@ export function TemplateLibraryModal({
   const handleUseTemplate = async (template: WorkflowTemplate) => {
     try {
       setImporting(true);
+      const workflow = parseToml(template.toml);
+      workflow.id = `${template.id}-${crypto.randomUUID().slice(0, 8)}`;
       await saveWorkflow(
-        template.toml,
+        toToml(workflow),
         `Created from template: ${template.name}`,
       );
       onClose();
-      navigate(`/workflows/${template.id}`);
+      navigate(`/workflows/${workflow.id}`);
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : String(err));
     } finally {

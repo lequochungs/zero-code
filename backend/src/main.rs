@@ -3,18 +3,23 @@ mod acp_sdk;
 mod auth;
 mod cua;
 mod executor;
+mod providers;
 mod store;
 mod terminal;
+mod workflow_git;
+mod workflow_github;
+mod workflow_linear;
+mod workflow_telegram;
 mod workspaces;
 
 use axum::{
-    Router,
     body::Body,
     extract::{Request, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
+    Router,
 };
 use std::{
     env, fs,
@@ -22,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-use auth::{AuthManager, resolve_auth_secret};
+use auth::{resolve_auth_secret, AuthManager};
 use store::WorkflowStore;
 use workspaces::WorkspaceRegistry;
 
@@ -33,6 +38,7 @@ pub struct AppState {
     pub auth: Arc<AuthManager>,
     pub workspaces: Arc<WorkspaceRegistry>,
     pub store: Arc<WorkflowStore>,
+    pub providers: Arc<providers::ProviderRegistry>,
 }
 
 fn is_public_asset(pathname: &str) -> bool {
@@ -43,11 +49,7 @@ fn is_public_asset(pathname: &str) -> bool {
         )
 }
 
-async fn auth_guard(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn auth_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let pathname = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -201,7 +203,9 @@ async fn main() {
         .unwrap_or_else(|_| root_dir.join("workflows.db"));
     let store = WorkflowStore::open(&db_path);
 
+    let providers = providers::ProviderRegistry::open(&data_dir).expect("Open provider registry");
     let state = Arc::new(AppState {
+        providers,
         root_dir,
         data_dir,
         build_dir,
@@ -211,6 +215,14 @@ async fn main() {
     });
 
     let app = Router::new()
+        .route("/api/providers", get(providers::list).post(providers::save))
+        .route("/api/providers/import-codex", post(providers::import_codex))
+        .route(
+            "/api/providers/{id}",
+            axum::routing::delete(providers::delete),
+        )
+        .route("/api/providers/{id}/sync", post(providers::sync))
+        .route("/api/providers/complete", post(providers::complete))
         // Auth
         .route("/api/auth/me", get(auth::get_me))
         .route("/api/auth/login", post(auth::post_login))
@@ -238,7 +250,10 @@ async fn main() {
             "/api/chat/conversations/{id}",
             get(acp::get_chat_conversation).delete(acp::delete_chat_conversation),
         )
-        .route("/api/chat/conversations/{id}/messages", get(acp::get_chat_messages))
+        .route(
+            "/api/chat/conversations/{id}/messages",
+            get(acp::get_chat_messages),
+        )
         // TryCua Desktop VM
         .route("/api/cua/status", get(cua::handle_cua_status))
         .route("/api/cua/action", post(cua::handle_cua_action))
@@ -307,7 +322,7 @@ async fn main() {
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{SignalKind, signal};
+        use tokio::signal::unix::{signal, SignalKind};
         let Ok(mut term) = signal(SignalKind::terminate()) else {
             return;
         };
