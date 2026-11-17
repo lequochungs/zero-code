@@ -66,6 +66,12 @@ before committing.
   `CODEX_ACP_PROMPT_SUGGESTIONS=false`: the follow-up suggestions it would
   generate after every turn are not rendered anywhere and also use that pinned
   model.
+- AGY as ACP provider (`WORKFLOW_ACP_AGY_CMD="agy acp"`, default): AGY resolves
+  models via Tier 1 (`/etc/antigravity/admin_settings.json` under `models.list`)
+  before Tier 3 (`AGY_LLM_GATEWAY_MODELS`). Custom gateway models must be
+  specified in `admin_settings.json` with explicit `maxTokens` (context window)
+  and `maxOutputTokens` (completion budget), otherwise AGY defaults to 32k/4k
+  and crashes with `maxMessageTokens must be positive, got 0` on large contexts.
 - `WORKFLOW_AGENT_SIMULATE=1` (or `provider = "simulate"` on an agent node)
   keeps a workflow run deterministic and offline.
 - Supported node types: `trigger`, `condition`, `action`, `llm`, `agent`,

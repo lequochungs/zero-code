@@ -304,6 +304,13 @@ All configuration is handled through environment variables:
 | `ZC_WORKSPACE_ROOT`           | unset                                         | Default root directory for creating or resolving workspaces   |
 | `WORKFLOW_ACP_CODEX_CMD`      | `npx -y @agentclientprotocol/codex-acp@2.5.0` | Command to launch the Codex ACP adapter                       |
 | `WORKFLOW_ACP_AGY_CMD`        | `agy acp`                                     | Command to launch the AGY ACP adapter                         |
+| `AGY_LLM_GATEWAY_URL`         | unset                                         | Custom LLM Gateway URL for AGY (e.g. `http://127.0.0.1:18877`) |
+| `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | unset                                       | Wire protocol for AGY gateway (e.g. `openai`)                 |
+| `AGY_LLM_GATEWAY_API_KEY`     | unset                                         | API key for AGY gateway authorization                         |
+| `AGY_LLM_GATEWAY_MODELS`      | unset                                         | Comma-separated model IDs advertised by AGY gateway           |
+| `AGY_LLM_GATEWAY_TIER_PRO`    | unset                                         | Pro tier model ID fallback for AGY                            |
+| `AGY_LLM_GATEWAY_TIER_FLASH`  | unset                                         | Flash tier model ID fallback for AGY                          |
+| `AGY_LLM_GATEWAY_TIER_FLASH_LITE` | unset                                     | Flash-Lite tier model ID fallback for AGY                     |
 | `INITIAL_AGENT_MODE`          | `agent-full-access`                           | Default permission preset for ACP agent sessions              |
 | `WORKFLOW_AGENT_AUTO_APPROVE` | unset                                         | Set to `1` to auto-approve tool permissions in headless runs  |
 | `WORKFLOW_AGENT_SIMULATE`     | unset                                         | Set to `1` to mock agent responses deterministically offline  |
@@ -332,6 +339,155 @@ or via `INITIAL_AGENT_MODE`:
 - `workspace-write`: Allows modifications inside the active workspace directory only.
 - `agent`: Delegates tool execution validation to the model guardian reviewer.
 - `agent-full-access`: Fully autonomous execution without confirmation prompts.
+
+### Antigravity (AGY) Provider & Custom Model Gateway
+
+Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the server launches `agy acp` over stdio (`WORKFLOW_ACP_AGY_CMD`).
+
+#### 1. Environment Variables (`.env`)
+
+Configure the connection to your custom LLM gateway:
+
+```bash
+# Command to run AGY ACP adapter (must be on PATH)
+WORKFLOW_ACP_AGY_CMD="agy acp"
+
+# Custom LLM Gateway configuration
+AGY_LLM_GATEWAY_URL="http://127.0.0.1:18877"
+AGY_LLM_GATEWAY_WIRE_PROTOCOL="openai"
+AGY_LLM_GATEWAY_API_KEY="sk-..."
+AGY_LLM_GATEWAY_MODELS="deepseek-v4.1-flash,gpt-6.1-sol,gpt-6-astra,gpt-6.1-terra,gpt-6-luna,claude-sonnet-5-5-medium,claude-sonnet-5-5-high,claude-opus-5-5-medium,claude-opus-5-5-high,gemini-3.8-flash-medium,gemini-3.8-flash-high,gemini-3.1-flash-image,step-5-preview-free,minimax-m3.1-flash-free"
+AGY_LLM_GATEWAY_TIER_PRO="deepseek-v4.1-flash"
+AGY_LLM_GATEWAY_TIER_FLASH="deepseek-v4.1-flash"
+AGY_LLM_GATEWAY_TIER_FLASH_LITE="deepseek-v4.1-flash"
+```
+
+#### 2. Model Metadata Configuration (`admin_settings.json`)
+
+`agy` resolves models through a tiered priority system:
+- **Tier 1 (Admin Settings)**: Defined in `admin_settings.json` under `models.list[]`.
+- **Tier 3 (Gateway / Environment)**: Derived from `AGY_LLM_GATEWAY_MODELS`.
+
+> [!IMPORTANT]
+> If custom models are only provided via `AGY_LLM_GATEWAY_MODELS` (Tier 3), `agy` lacks context window and output token metadata. For unrecognized model families, it falls back to **32,768 tokens** max context and **4,096 tokens** max output. When workspace files, system instructions, and chat history exceed 32k tokens, the remaining message capacity drops below zero, causing:
+> `⚠ agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0`.
+>
+> To avoid this, declare your custom models in `admin_settings.json` (Tier 1) with their exact context window (`maxTokens`) and safe output limits (`maxOutputTokens`).
+
+**Configuration File Location:**
+- **Linux**: `/etc/antigravity/admin_settings.json`
+- **macOS**: `/Library/Application Support/Antigravity/admin_settings.json`
+- **Windows**: `%PROGRAMDATA%\Antigravity\admin_settings.json`
+- *(Or override the path via `ANTIGRAVITY_ADMIN_SETTINGS_PATH`)*
+
+**Example `admin_settings.json`:**
+
+```json
+{
+  "models": {
+    "list": [
+      {
+        "modelId": "deepseek-v4.1-flash",
+        "displayName": "DeepSeek V4.1 Flash 1017",
+        "maxTokens": 1000000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gpt-6.1-sol",
+        "displayName": "GPT-6.1-Sol",
+        "maxTokens": 500000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gpt-6-astra",
+        "displayName": "GPT-6-Astra",
+        "maxTokens": 272000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gpt-6.1-terra",
+        "displayName": "GPT-6.1 Terra",
+        "maxTokens": 500000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gpt-6-luna",
+        "displayName": "GPT-6-Luna",
+        "maxTokens": 272000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "claude-sonnet-5-5-medium",
+        "displayName": "Claude Sonnet 5.5 (Medium)",
+        "maxTokens": 1048576,
+        "maxOutputTokens": 128000,
+        "supportsThinking": false,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gemini-3.8-flash-high",
+        "displayName": "Gemini 3.8 Flash (High)",
+        "maxTokens": 1048576,
+        "maxOutputTokens": 65536,
+        "supportsThinking": false,
+        "supportsImages": true
+      },
+      {
+        "modelId": "gemini-3.1-flash-image",
+        "displayName": "Gemini 3.1 Flash Image",
+        "maxTokens": 32768,
+        "maxOutputTokens": 8192,
+        "supportsThinking": false,
+        "supportsImages": true
+      },
+      {
+        "modelId": "step-5-preview-free",
+        "displayName": "Step 5 Preview Free",
+        "maxTokens": 1000000,
+        "maxOutputTokens": 65536,
+        "supportsThinking": true,
+        "supportsImages": true
+      },
+      {
+        "modelId": "minimax-m3.1-flash-free",
+        "displayName": "MiniMax M3.1 Flash Free",
+        "maxTokens": 1000000,
+        "maxOutputTokens": 128000,
+        "supportsThinking": true,
+        "supportsImages": true
+      }
+    ],
+    "defaultModelId": "deepseek-v4.1-flash",
+    "tiers": {
+      "pro": ["deepseek-v4.1-flash"],
+      "flash": ["deepseek-v4.1-flash"],
+      "flashLite": ["deepseek-v4.1-flash"]
+    }
+  }
+}
+```
+
+#### Field Specifications
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `modelId` | string | Exact model identifier sent in ACP requests (matching gateway model ID). |
+| `displayName` | string | Label displayed in the model selection dropdown in the UI. |
+| `maxTokens` | integer | Total context window capacity (e.g. `1000000`, `1048576`, `500000`). |
+| `maxOutputTokens` | integer | Maximum completion tokens. Ensure `maxTokens - maxOutputTokens > 0` leaves sufficient room for messages and tools. |
+| `supportsThinking` | boolean | Enables the reasoning/thinking effort slider in the chat controls. |
+| `supportsImages` | boolean | Enables multimodal image and screenshot attachment support. |
+| `tiers` | object | Model tier assignments. Each tier (`pro`, `flash`, `flashLite`) accepts a list of model IDs: `["<model-id>"]`. |
 
 ### Access Control & Authentication
 
