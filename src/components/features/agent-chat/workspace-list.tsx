@@ -3,6 +3,7 @@ import {
   Check,
   FileCode2,
   GitBranch,
+  Loader2,
   MessageSquarePlus,
   Pencil,
   Trash2,
@@ -14,6 +15,7 @@ import { ActivityDot, type WorkspaceActivity } from "./workspace-activity";
 
 export interface WorkspaceListProps {
   workspaces: WorkspaceSummary[];
+  loading?: boolean;
   activeId: string | null;
   activity?: WorkspaceActivity;
   onSelect: (id: string) => void;
@@ -33,6 +35,7 @@ export interface WorkspaceListProps {
  */
 export function WorkspaceList({
   workspaces,
+  loading = false,
   activeId,
   activity,
   onSelect,
@@ -64,6 +67,15 @@ export function WorkspaceList({
     }
     setRenaming(null);
   };
+
+  if (workspaces.length === 0 && loading) {
+    return (
+      <p className="flex items-center gap-2 px-2 py-2 text-[11px] leading-4 text-neutral-500">
+        <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+        Loading folders…
+      </p>
+    );
+  }
 
   if (workspaces.length === 0) {
     return (

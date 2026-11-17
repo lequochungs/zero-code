@@ -8,6 +8,8 @@ import {
 } from "../api/workspaces";
 
 const ACTIVE_KEY = "zero-code:active-workspace";
+let loadRetryAttempts = 0;
+let loadRetryTimer: number | null = null;
 
 function readActiveId(): string | null {
   if (typeof window === "undefined") return null;
@@ -74,17 +76,32 @@ export const useWorkspacesStore = create<WorkspacesState>((set, get) => ({
 
   load: async () => {
     if (get().status === "loading") return;
+    if (loadRetryTimer) clearTimeout(loadRetryTimer);
+    loadRetryTimer = null;
     set({ status: "loading", error: null });
     try {
       const { workspaces } = await listWorkspaces();
       const activeId = pickActive(workspaces, readActiveId());
       writeActiveId(activeId);
+      loadRetryAttempts = 0;
       set({ workspaces, activeId, status: "ready" });
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       set({
         status: "error",
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
       });
+      // A deploy or short outage can make this the first request on a fresh
+      // page load. Keep retrying in the background so the page can recover
+      // without requiring another manual refresh.
+      if (typeof window !== "undefined") {
+        loadRetryAttempts += 1;
+        const delay = Math.min(1_000 * 2 ** (loadRetryAttempts - 1), 30_000);
+        loadRetryTimer = window.setTimeout(() => {
+          loadRetryTimer = null;
+          if (get().status === "error") void get().load();
+        }, delay);
+      }
     }
   },
 
@@ -93,6 +110,7 @@ export const useWorkspacesStore = create<WorkspacesState>((set, get) => ({
       const { workspaces } = await listWorkspaces();
       const activeId = pickActive(workspaces, get().activeId);
       writeActiveId(activeId);
+      loadRetryAttempts = 0;
       set({ workspaces, activeId, status: "ready", error: null });
     } catch (error) {
       set({

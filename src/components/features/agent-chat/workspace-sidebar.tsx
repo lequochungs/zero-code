@@ -79,6 +79,7 @@ export function WorkspaceSidebar({
 }: WorkspaceSidebarProps) {
   const workspaces = useWorkspacesStore((state) => state.workspaces);
   const activeId = useWorkspacesStore((state) => state.activeId);
+  const status = useWorkspacesStore((state) => state.status);
   const setActive = useWorkspacesStore((state) => state.setActive);
   const openPanelTab = useWorkspacePanelStore((state) => state.openTab);
   const navigate = useNavigate();
@@ -241,6 +242,7 @@ export function WorkspaceSidebar({
       <div className="flex max-h-[38%] flex-col overflow-y-auto px-2 pt-2 pb-2 md:pt-0">
         <WorkspaceList
           workspaces={workspaces}
+          loading={status !== "ready"}
           activeId={activeId}
           activity={sessions}
           onSelect={(id) => {

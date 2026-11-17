@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
 import type {
   KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
@@ -161,6 +162,9 @@ export default function ChatPage() {
   };
 
   const active = workspaces.find((workspace) => workspace.id === activeId);
+  // `error` is still a transient state while the store retries. Only a
+  // successful `ready` response is allowed to mean there are no workspaces.
+  const loadingWorkspaces = workspaces.length === 0 && status !== "ready";
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -209,16 +213,21 @@ export default function ChatPage() {
               </>
             ) : null}
           </>
+        ) : loadingWorkspaces ? (
+          <section
+            aria-live="polite"
+            className="flex min-h-0 flex-1 flex-col items-center justify-center bg-neutral-950 px-6 text-center"
+          >
+            <Loader2
+              className="h-6 w-6 animate-spin text-emerald-300"
+              aria-hidden
+            />
+            <p className="mt-3 text-xs text-neutral-400">Loading workspaces…</p>
+          </section>
         ) : (
           <NoWorkspace onAdd={openAddDialog} />
         )}
       </div>
-
-      {status === "loading" && workspaces.length === 0 ? (
-        <p className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 text-xs text-neutral-600">
-          Loading workspaces…
-        </p>
-      ) : null}
     </div>
   );
 }
