@@ -838,7 +838,7 @@ interface ChatStore {
   removeDraftAttachment: (key: string, attachmentId: string) => void;
   setProvider: (key: string, provider: AgentProviderId) => void;
   /** Fetch the agent's settings once, so the picker works before turn one. */
-  loadConfig: (key: string, provider: AgentProviderId) => void;
+  loadConfig: (key: string, provider: AgentProviderId, force?: boolean) => void;
   setConfig: (key: string, configId: string, value: string) => void;
   selectProviderModel: (
     key: string,
@@ -890,6 +890,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
   /** Backoff state for a socket that dropped without us closing it. */
   const reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const reconnectAttempts = new Map<string, number>();
+  const configRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const configRetryAttempts = new Map<string, number>();
+  const configRequestIds = new Map<string, number>();
   const openedOnce = new Set<string>();
   /** Keepalive beats, so the server can tell a live tab from a half-open one. */
   const keepaliveTimers = new Map<string, ReturnType<typeof setInterval>>();
@@ -1017,6 +1020,37 @@ export const useChatStore = create<ChatStore>((set, get) => {
     keepaliveTimers.delete(key);
   };
 
+  const clearConfigRetry = (key: string) => {
+    const timer = configRetryTimers.get(key);
+    if (timer) clearTimeout(timer);
+    configRetryTimers.delete(key);
+  };
+
+  const scheduleConfigRetry = (
+    key: string,
+    provider: AgentProviderId,
+    catalogKey: string,
+  ) => {
+    if (configRetryTimers.has(key)) return;
+    const attempt = (configRetryAttempts.get(key) ?? 0) + 1;
+    configRetryAttempts.set(key, attempt);
+    const delay = Math.min(1_000 * 2 ** (attempt - 1), 30_000);
+    const timer = setTimeout(() => {
+      configRetryTimers.delete(key);
+      const session = get().sessions[key];
+      if (
+        !session ||
+        session.provider !== provider ||
+        session.catalogProvider !== catalogKey
+      ) {
+        configRetryAttempts.delete(key);
+        return;
+      }
+      get().loadConfig(key, provider, true);
+    }, delay);
+    configRetryTimers.set(key, timer);
+  };
+
   const connect = (key: string) => {
     if (sockets.has(key)) return;
     const socket = new WebSocket(socketUrl());
@@ -1029,6 +1063,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
       openedOnce.add(key);
       reconnectAttempts.delete(key);
       update(key, (session) => ({ ...session, connected: true }));
+      const current = get().sessions[key];
+      if (current) {
+        // HTTP and WebSocket can recover on different schedules. A healthy
+        // socket is also a useful signal to retry a catalogue that failed
+        // while the backend was unavailable.
+        get().loadConfig(key, current.provider, Boolean(current.configError));
+      }
       stopKeepalive(key);
       keepaliveTimers.set(
         key,
@@ -1314,6 +1355,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
         sockets.delete(k);
         pending.delete(k);
         stopKeepalive(k);
+        clearConfigRetry(k);
+        configRetryAttempts.delete(k);
+        configRequestIds.delete(k);
         openedOnce.delete(k);
         const timer = reconnectTimers.get(k);
         if (timer) clearTimeout(timer);
@@ -1348,6 +1392,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
     setProvider: (key, provider) =>
       update(key, (session) => {
         if (session.provider === provider) return session;
+        clearConfigRetry(key);
+        configRetryAttempts.delete(key);
         // Settings belong to the agent that advertised them: model ids and
         // option ids differ per provider, and `simulate` has none at all.
         // Drop them so the picker cannot show the previous agent's models;
@@ -1370,6 +1416,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
     selectProviderModel: (key, providerId, modelId, modelName) => {
       const session = get().sessions[key];
       if (!session || session.sessionId || session.running) return;
+      clearConfigRetry(key);
+      configRetryAttempts.delete(key);
       update(key, (current) => ({
         ...current,
         config: {
@@ -1386,7 +1434,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       get().loadConfig(key, session.provider);
     },
 
-    loadConfig: (key, provider) => {
+    loadConfig: (key, provider, force = false) => {
       const session = get().sessions[key];
       if (!session || provider === "simulate") return;
       // Only trust a catalogue that belongs to this provider. Checking
@@ -1395,14 +1443,19 @@ export const useChatStore = create<ChatStore>((set, get) => {
       const catalogKey = `${provider}:${session.config.__llm_provider ?? "default"}`;
       const fresh =
         session.catalogProvider === catalogKey &&
-        session.configOptions.length > 0;
-      if (fresh) return;
+        session.configOptions.length > 0 &&
+        !session.configError;
+      if (fresh && !force) return;
       if (
+        !force &&
         session.catalogProvider === catalogKey &&
         session.configStatus === "loading"
       ) {
         return;
       }
+      clearConfigRetry(key);
+      const requestId = (configRequestIds.get(key) ?? 0) + 1;
+      configRequestIds.set(key, requestId);
       update(key, (current) => ({
         ...current,
         configStatus: "loading",
@@ -1414,12 +1467,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
         session.config.__llm_provider ??
           (session.sessionId ? "native" : undefined),
       )
-        .then(({ configOptions, models, llmProvider, error }) => {
+        .then(({ configOptions, models, llmProvider, error, retryable }) => {
           // The picker may have moved on while the probe was in flight; a
           // late answer must not relabel the newly selected provider.
           if (
             get().sessions[key]?.provider !== provider ||
-            get().sessions[key]?.catalogProvider !== catalogKey
+            get().sessions[key]?.catalogProvider !== catalogKey ||
+            configRequestIds.get(key) !== requestId
           )
             return;
           if (configOptions.length === 0) {
@@ -1429,8 +1483,15 @@ export const useChatStore = create<ChatStore>((set, get) => {
               configError:
                 error ?? "Cannot load models for this engine and provider.",
             }));
+            if (retryable) {
+              scheduleConfigRetry(key, provider, catalogKey);
+            } else {
+              configRetryAttempts.delete(key);
+            }
             return;
           }
+          clearConfigRetry(key);
+          configRetryAttempts.delete(key);
           update(key, (current) => {
             const requested = current.config.model;
             const modelOption = configOptions.find(
@@ -1465,14 +1526,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
         .catch(() => {
           if (
             get().sessions[key]?.provider !== provider ||
-            get().sessions[key]?.catalogProvider !== catalogKey
+            get().sessions[key]?.catalogProvider !== catalogKey ||
+            configRequestIds.get(key) !== requestId
           )
             return;
           update(key, (current) => ({
             ...current,
             configStatus: "idle",
-            configError: "Cannot load models. Select a model to retry.",
+            configError: "Cannot load models yet. Retrying…",
           }));
+          scheduleConfigRetry(key, provider, catalogKey);
         });
     },
 
@@ -1537,6 +1600,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
       // along with the start message instead.
       if (configId === "__llm_provider") {
         if (session.sessionId) return;
+        clearConfigRetry(key);
+        configRetryAttempts.delete(key);
         update(key, (current) => ({
           ...current,
           config: { __llm_provider: value },
@@ -1705,6 +1770,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
       pending.delete(key);
       openedOnce.delete(key);
       stopKeepalive(key);
+      clearConfigRetry(key);
+      configRetryAttempts.delete(key);
+      configRequestIds.delete(key);
       reconnectAttempts.delete(key);
       const reconnectTimer = reconnectTimers.get(key);
       if (reconnectTimer) clearTimeout(reconnectTimer);

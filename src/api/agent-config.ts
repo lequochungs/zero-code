@@ -9,6 +9,8 @@ export interface AgentConfigResponse {
   models?: AgentModelOption[];
   /** Present when the agent could not be reached; the picker just hides. */
   error?: string;
+  /** A short backend/network outage can clear without the user changing anything. */
+  retryable?: boolean;
   llmProvider?: string;
   /** True when the server kept the last known provider catalogue. */
   catalogStale?: boolean;
@@ -26,6 +28,7 @@ export async function fetchAgentConfig(
   try {
     const response = await fetch(
       `/api/agent/config?provider=${encodeURIComponent(provider)}${llmProvider ? `&llm_provider=${encodeURIComponent(llmProvider)}` : ""}`,
+      { signal: AbortSignal.timeout(20_000) },
     );
     let payload: AgentConfigResponse | undefined;
     try {
@@ -34,11 +37,18 @@ export async function fetchAgentConfig(
       payload = undefined;
     }
     if (!response.ok) {
+      const retryable =
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status >= 500;
       return {
         configOptions: [],
         models: [],
-        error:
-          payload?.error ?? `Could not load models (HTTP ${response.status}).`,
+        error: retryable
+          ? "Model catalog is temporarily unavailable. Reconnecting…"
+          : (payload?.error ??
+            `Could not load models (HTTP ${response.status}).`),
+        retryable,
       };
     }
     return (
@@ -56,6 +66,7 @@ export async function fetchAgentConfig(
         cause instanceof Error && cause.message
           ? `Could not reach the model catalog: ${cause.message}`
           : "Could not reach the model catalog.",
+      retryable: true,
     };
   }
 }

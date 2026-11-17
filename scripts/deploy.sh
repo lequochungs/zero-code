@@ -48,5 +48,22 @@ restart_unit() {
   return 1
 }
 
+wait_for_backend() {
+  local code
+  for _ in $(seq 1 30); do
+    code="$(
+      curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+        --max-time 2 http://127.0.0.1:3030/ 2>/dev/null || true
+    )"
+    if [[ "$code" == "200" ]]; then
+      return
+    fi
+    sleep 1
+  done
+  echo "Cannot reach $UNIT on port 3030 after restart (last HTTP $code)." >&2
+  return 1
+}
+
 restart_unit
+wait_for_backend
 systemctl --no-pager status "$UNIT" | head -5

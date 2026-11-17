@@ -138,6 +138,20 @@ export function AgentChatPanel({
     session?.provider,
     session?.config.__llm_provider,
   ]);
+  useEffect(() => {
+    const refresh = () => loadConfig(activeKey, provider, true);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("online", refresh);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.removeEventListener("online", refresh);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [loadConfig, activeKey, provider]);
   // Once a turn exists the provider is fixed for the thread.
   const started = !empty || Boolean(session?.sessionId);
   const llmProviderId =
