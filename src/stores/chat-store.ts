@@ -897,6 +897,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
   const configRetryAttempts = new Map<string, number>();
   const configRequestIds = new Map<string, number>();
   const openedOnce = new Set<string>();
+  /** The stored thread currently attached to the open websocket per chat. */
+  const attachedSessions = new Map<string, string>();
   /** Keepalive beats, so the server can tell a live tab from a half-open one. */
   const keepaliveTimers = new Map<string, ReturnType<typeof setInterval>>();
   const idleDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -994,6 +996,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       pending.set(key, queue);
       return;
     }
+    if (message.type === "resume") attachedSessions.set(key, message.sessionId);
     socket.send(JSON.stringify(message));
   };
 
@@ -1043,7 +1046,19 @@ export const useChatStore = create<ChatStore>((set, get) => {
   const resumeStored = (key: string, sessionId: string) => {
     const session = get().sessions[key];
     if (!session) return;
-    if (session.connected && session.running) return;
+    if (session.connected && attachedSessions.get(key) === sessionId) {
+      return;
+    }
+    if (
+      pending
+        .get(key)
+        ?.some(
+          (message) =>
+            message.type === "resume" && message.sessionId === sessionId,
+        )
+    ) {
+      return;
+    }
     clearIdleDisconnect(key);
     connect(key);
     send(key, {
@@ -1127,6 +1142,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
       const first = !openedOnce.has(key);
       openedOnce.add(key);
       reconnectAttempts.delete(key);
+      // A new WebSocket has no backend session until it receives `resume`.
+      attachedSessions.delete(key);
       update(key, (session) => ({ ...session, connected: true }));
       const current = get().sessions[key];
       if (current) {
@@ -1176,6 +1193,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       // Ignore the close of a socket that reset() already replaced.
       if (sockets.get(key) !== socket) return;
       sockets.delete(key);
+      attachedSessions.delete(key);
       stopKeepalive(key);
       clearIdleDisconnect(key);
       const onPurpose = intentionalCloses.has(socket);
@@ -1450,6 +1468,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         if (socket) intentionalCloses.add(socket);
         socket?.close();
         sockets.delete(k);
+        attachedSessions.delete(k);
         pending.delete(k);
         stopKeepalive(k);
         clearIdleDisconnect(k);

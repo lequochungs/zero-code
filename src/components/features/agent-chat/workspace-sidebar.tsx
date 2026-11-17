@@ -126,23 +126,25 @@ export function WorkspaceSidebar({
     const chat = useChatStore.getState();
     for (const entry of recent.sessions) {
       if (entry.running) {
-        const found = Object.values(chat.sessions).some(
-          (s) =>
-            s.workspaceId === entry.workspaceId &&
-            (s.sessionId === entry.sessionId || s.resuming === entry.sessionId),
-        );
-        if (!found) {
-          const sessionKey = `${entry.workspaceId}:${entry.sessionId}`;
-          const provider = providerOf(entry);
-          chat.openStored(
-            entry.workspaceId,
-            sessionKey,
-            entry.sessionId,
-            provider,
-            false,
-            true,
+        const existingKey = Object.keys(chat.sessions).find((key) => {
+          const session = chat.sessions[key];
+          return (
+            session.workspaceId === entry.workspaceId &&
+            (session.sessionId === entry.sessionId ||
+              session.resuming === entry.sessionId)
           );
-        }
+        });
+        const sessionKey =
+          existingKey ?? `${entry.workspaceId}:${entry.sessionId}`;
+        const provider = providerOf(entry);
+        chat.openStored(
+          entry.workspaceId,
+          sessionKey,
+          entry.sessionId,
+          provider,
+          false,
+          true,
+        );
       }
     }
   }, [recent.sessions]);
