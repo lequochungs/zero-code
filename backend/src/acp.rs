@@ -112,13 +112,32 @@ fn provider_catalog_payload(
             .into_iter()
             .find(|level| default.reasoning_levels.iter().any(|v| v == level))
             .unwrap_or(&default.reasoning_levels[0]);
+        let mut levels = [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+        ]
+        .into_iter()
+        .filter(|level| {
+            provider
+                .models
+                .iter()
+                .any(|model| model.reasoning_levels.iter().any(|value| value == *level))
+        })
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        for model in &provider.models {
+            for level in &model.reasoning_levels {
+                if !levels.contains(level) {
+                    levels.push(level.clone());
+                }
+            }
+        }
         options.push(serde_json::json!({
             "id": effort_id,
             "name": "Reasoning",
             "category": "thought_level",
             "type": "select",
             "currentValue": preferred,
-            "options": default.reasoning_levels.iter().map(|level| serde_json::json!({
+            "options": levels.iter().map(|level| serde_json::json!({
                 "value": level,
                 "name": level,
             })).collect::<Vec<_>>(),
@@ -3462,6 +3481,11 @@ mod tests {
             .find(|option| option["id"] == "reasoning_effort")
             .unwrap();
         assert_eq!(reasoning["currentValue"], "high");
+        assert!(reasoning["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|choice| choice["value"] == "max"));
         let mode = options
             .iter()
             .find(|option| option["id"] == "mode")
