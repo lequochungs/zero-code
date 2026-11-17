@@ -1414,7 +1414,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         session.config.__llm_provider ??
           (session.sessionId ? "native" : undefined),
       )
-        .then(({ configOptions, models, llmProvider }) => {
+        .then(({ configOptions, models, llmProvider, error }) => {
           // The picker may have moved on while the probe was in flight; a
           // late answer must not relabel the newly selected provider.
           if (
@@ -1426,7 +1426,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
             update(key, (current) => ({
               ...current,
               configStatus: "idle",
-              configError: "Cannot load models for this engine and provider.",
+              configError:
+                error ?? "Cannot load models for this engine and provider.",
             }));
             return;
           }

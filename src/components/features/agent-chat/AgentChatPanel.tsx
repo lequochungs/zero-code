@@ -483,7 +483,7 @@ export function AgentChatPanel({
       </div>
 
       {session?.configError ? (
-        <p role="status" className="px-4 py-2 text-xs text-rose-300">
+        <p role="alert" className="px-4 py-2 text-xs text-rose-300">
           {session.configError}
         </p>
       ) : null}

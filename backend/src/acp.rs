@@ -35,12 +35,284 @@ const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 /// upgrade must not silently change how our threads behave.
 const CODEX_ACP_VERSION: &str = "2.5.0";
 const CATALOG_TTL: Duration = Duration::from_secs(300);
+const CATALOG_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(15);
+const CATALOG_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const CATALOG_PROBE_ATTEMPTS: usize = 2;
 
 static CATALOG_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
     OnceLock::new();
 
 fn catalog_cache() -> &'static Mutex<HashMap<String, (Instant, serde_json::Value)>> {
     CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn provider_catalog_payload(
+    engine: &str,
+    provider: &crate::providers::Provider,
+) -> Result<serde_json::Value, String> {
+    if provider.models.is_empty() {
+        return Err(format!("{} has no synced models", provider.name));
+    }
+    if !provider
+        .models
+        .iter()
+        .any(|model| model.id == provider.default_model)
+    {
+        return Err(format!(
+            "{} default model {} is not in its synced catalog",
+            provider.name, provider.default_model
+        ));
+    }
+
+    let choices = provider
+        .models
+        .iter()
+        .map(|model| {
+            let mut choice = serde_json::json!({
+                "value": model.id,
+                "name": model.name,
+            });
+            if let Some(context) = model.context_window {
+                let description = match model.max_output_tokens {
+                    Some(output) => format!(
+                        "{}k context · {}k max output",
+                        context / 1000,
+                        output / 1000
+                    ),
+                    None => format!("{}k context", context / 1000),
+                };
+                choice["description"] = serde_json::Value::String(description);
+            }
+            choice
+        })
+        .collect::<Vec<_>>();
+
+    let mut options = vec![serde_json::json!({
+        "id": "model",
+        "name": "Model",
+        "description": "Model supplied by the app-managed provider catalog",
+        "category": "model",
+        "type": "select",
+        "currentValue": provider.default_model,
+        "options": choices,
+    })];
+
+    let default = provider
+        .models
+        .iter()
+        .find(|model| model.id == provider.default_model)
+        .expect("default model was validated above");
+    if !default.reasoning_levels.is_empty() {
+        let effort_id = if engine == "agy" {
+            "thought_level"
+        } else {
+            "reasoning_effort"
+        };
+        let preferred = ["high", "medium", "low", "xhigh", "max", "ultra", "none"]
+            .into_iter()
+            .find(|level| default.reasoning_levels.iter().any(|v| v == level))
+            .unwrap_or(&default.reasoning_levels[0]);
+        options.push(serde_json::json!({
+            "id": effort_id,
+            "name": "Reasoning",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": preferred,
+            "options": default.reasoning_levels.iter().map(|level| serde_json::json!({
+                "value": level,
+                "name": level,
+            })).collect::<Vec<_>>(),
+        }));
+    }
+
+    if engine == "codex" {
+        let current_mode =
+            env::var("INITIAL_AGENT_MODE").unwrap_or_else(|_| "agent-full-access".to_string());
+        let current_mode = ["read-only", "workspace-write", "agent", "agent-full-access"]
+            .contains(&current_mode.as_str())
+            .then_some(current_mode)
+            .unwrap_or_else(|| "agent-full-access".to_string());
+        options.push(serde_json::json!({
+            "id": "mode",
+            "name": "Mode",
+            "description": "Approval and sandboxing preset for the session",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current_mode,
+            "options": [
+                {
+                    "value": "read-only",
+                    "name": "Read-only",
+                    "description": "Requires approval to edit files and access the internet."
+                },
+                {
+                    "value": "workspace-write",
+                    "name": "Workspace access",
+                    "description": "Edit workspace files; ask before writing outside the workspace or accessing the network."
+                },
+                {
+                    "value": "agent",
+                    "name": "Auto review",
+                    "description": "Only ask for actions detected as potentially unsafe."
+                },
+                {
+                    "value": "agent-full-access",
+                    "name": "Full access",
+                    "description": "Unrestricted access to the internet and files on this machine."
+                }
+            ],
+        }));
+    }
+
+    let models = provider
+        .models
+        .iter()
+        .flat_map(|model| {
+            if model.reasoning_levels.is_empty() {
+                vec![serde_json::json!({
+                    "modelId": model.id,
+                    "name": model.name,
+                })]
+            } else {
+                model
+                    .reasoning_levels
+                    .iter()
+                    .map(|level| {
+                        serde_json::json!({
+                            "modelId": format!("{}[{}]", model.id, level),
+                            "name": model.name,
+                        })
+                    })
+                    .collect()
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Ok(serde_json::json!({
+        "configOptions": options,
+        "models": models,
+    }))
+}
+
+fn catalog_rpc_error(method: &str, response: &serde_json::Value) -> Option<String> {
+    let error = response.get("error")?;
+    let message = error
+        .get("message")
+        .and_then(|value| value.as_str())
+        .or_else(|| error.as_str())
+        .unwrap_or("unknown ACP error");
+    let code = error
+        .get("code")
+        .and_then(|value| value.as_i64())
+        .map(|value| format!(" (code {value})"))
+        .unwrap_or_default();
+    // Do not attach `error.data`: bridges sometimes echo request metadata, and
+    // this response is rendered in the browser.
+    Some(format!("{method} failed: {message}{code}"))
+}
+
+async fn read_catalog_response(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    id: i64,
+) -> Result<serde_json::Value, String> {
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|_| "ACP catalog probe could not read the adapter response".to_string())?
+            .ok_or_else(|| "ACP catalog probe exited before answering".to_string())?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("id").and_then(|value| value.as_i64()) == Some(id) {
+            return Ok(value);
+        }
+    }
+}
+
+async fn probe_agent_catalog(
+    provider: &str,
+    cmd_name: &str,
+    args: &[String],
+    cwd: &str,
+    extra_env: &HashMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    let mut child = spawn_acp_command(cmd_name, args, cwd, extra_env, false)
+        .map_err(|_| format!("Could not start the {provider} ACP adapter"))?;
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "ACP catalog probe could not open adapter input".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ACP catalog probe could not open adapter output".to_string())?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let probe = async {
+        let init_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
+            }
+        });
+        stdin
+            .write_all(format!("{init_msg}\n").as_bytes())
+            .await
+            .map_err(|_| "ACP catalog probe could not initialize the adapter".to_string())?;
+        let init = tokio::time::timeout(
+            CATALOG_INITIALIZE_TIMEOUT,
+            read_catalog_response(&mut lines, 1),
+        )
+        .await
+        .map_err(|_| "ACP adapter initialization timed out".to_string())??;
+        if let Some(error) = catalog_rpc_error("initialize", &init) {
+            return Err(error);
+        }
+
+        let new_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd,
+                "mcpServers": [],
+            }
+        });
+        stdin
+            .write_all(format!("{new_msg}\n").as_bytes())
+            .await
+            .map_err(|_| "ACP catalog probe could not create a session".to_string())?;
+        let session = tokio::time::timeout(
+            CATALOG_SESSION_TIMEOUT,
+            read_catalog_response(&mut lines, 2),
+        )
+        .await
+        .map_err(|_| "ACP adapter catalog request timed out".to_string())??;
+        if let Some(error) = catalog_rpc_error("session/new", &session) {
+            return Err(error);
+        }
+        let result = session
+            .get("result")
+            .ok_or_else(|| "ACP adapter returned no result for the catalog request".to_string())?;
+        let config_options = normalize_config_options(result.get("configOptions"));
+        if config_options.is_empty() {
+            return Err("ACP adapter returned no configurable models".to_string());
+        }
+        warn_unknown_model(&config_options);
+        Ok(serde_json::json!({
+            "configOptions": config_options,
+            "models": normalize_models(result.get("models")),
+        }))
+    }
+    .await;
+
+    kill_acp_child(&mut child).await;
+    probe
 }
 
 fn spawn_acp_command(
@@ -339,6 +611,33 @@ pub async fn get_agent_config(
                 .into_response()
         }
     };
+    let llm_provider = selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native");
+
+    // The app owns an OpenAI-compatible provider's catalog. Build the picker
+    // from that source instead of spawning Codex/AGY merely to rediscover the
+    // same models. This also makes first paint fast and keeps a transient
+    // adapter start failure from disabling the chat composer.
+    if let Some(selected_provider) = &selected {
+        match provider_catalog_payload(&provider, selected_provider) {
+            Ok(mut payload) => {
+                payload["llmProvider"] = serde_json::json!(selected_provider.id);
+                return Json(payload).into_response();
+            }
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "configOptions": [],
+                        "models": [],
+                        "error": error,
+                        "llmProvider": selected_provider.id,
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let cache_key = format!(
         "{provider}:{}",
         selected
@@ -350,8 +649,7 @@ pub async fn get_agent_config(
         if let Some((at, val)) = cache.get(&cache_key) {
             if at.elapsed() < CATALOG_TTL {
                 let mut payload = val.clone();
-                payload["llmProvider"] =
-                    serde_json::json!(selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native"));
+                payload["llmProvider"] = serde_json::json!(llm_provider);
                 return Json(payload).into_response();
             }
         }
@@ -372,84 +670,55 @@ pub async fn get_agent_config(
         }
     }
 
-    let Ok(mut child) = spawn_acp_command(&cmd_name, &args, &cwd, &extra_env, false) else {
-        return Json(serde_json::json!({ "configOptions": [], "models": [] })).into_response();
-    };
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-
-    let init_msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {},
-            "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
-        }
-    });
-    let _ = stdin.write_all(format!("{init_msg}\n").as_bytes()).await;
-
-    let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
-                    break;
+    let mut last_error = String::new();
+    for attempt in 0..CATALOG_PROBE_ATTEMPTS {
+        match probe_agent_catalog(&provider, &cmd_name, &args, &cwd, &extra_env).await {
+            Ok(mut payload) => {
+                payload["llmProvider"] = serde_json::json!(llm_provider);
+                if let Ok(mut cache) = catalog_cache().lock() {
+                    cache.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
+                    cache.insert(cache_key, (Instant::now(), payload.clone()));
+                }
+                return Json(payload).into_response();
+            }
+            Err(error) => {
+                eprintln!(
+                    "[zero-code-rust] {provider} catalog probe attempt {}/{} failed: {error}",
+                    attempt + 1,
+                    CATALOG_PROBE_ATTEMPTS
+                );
+                last_error = error;
+                if attempt + 1 < CATALOG_PROBE_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
-        }
-    })
-    .await;
-
-    let new_msg = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "session/new",
-        "params": {
-            "cwd": cwd,
-            "mcpServers": [],
-        }
-    });
-    let _ = stdin.write_all(format!("{new_msg}\n").as_bytes()).await;
-
-    let mut result_payload = serde_json::json!({ "configOptions": [], "models": [] });
-    let _ = tokio::time::timeout(Duration::from_secs(20), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                    if let Some(res) = val.get("result") {
-                        let config_options = normalize_config_options(res.get("configOptions"));
-                        warn_unknown_model(&config_options);
-                        let models = normalize_models(res.get("models"));
-                        result_payload = serde_json::json!({
-                            "configOptions": config_options,
-                            "models": models,
-                        });
-                    }
-                    break;
-                }
-            }
-        }
-    })
-    .await;
-
-    kill_acp_child(&mut child).await;
-    if result_payload
-        .get("configOptions")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false)
-    {
-        if let Ok(mut cache) = catalog_cache().lock() {
-            cache.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
-            cache.insert(cache_key, (Instant::now(), result_payload.clone()));
         }
     }
 
-    result_payload["llmProvider"] =
-        serde_json::json!(selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native"));
-    Json(result_payload).into_response()
+    // A temporary adapter failure must not discard a catalog that worked
+    // before. Keep serving it, mark the response as stale, and defer another
+    // expensive probe until the normal cache window expires.
+    if let Ok(mut cache) = catalog_cache().lock() {
+        if let Some((at, payload)) = cache.get_mut(&cache_key) {
+            let mut stale = payload.clone();
+            stale["catalogStale"] = serde_json::json!(true);
+            stale["llmProvider"] = serde_json::json!(llm_provider);
+            *payload = stale.clone();
+            *at = Instant::now();
+            return Json(stale).into_response();
+        }
+    }
+
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "configOptions": [],
+            "models": [],
+            "error": format!("Could not load {provider} models: {last_error}"),
+            "llmProvider": llm_provider,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2997,7 +3266,7 @@ pub async fn delete_chat_conversation(
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_failure_message, rpc_error_message, turn_rows};
+    use super::{agent_failure_message, provider_catalog_payload, rpc_error_message, turn_rows};
 
     #[test]
     fn shared_engine_routes_updates_and_replay_by_session_id() {
@@ -3148,6 +3417,62 @@ mod tests {
         );
         // An adapter that advertises no choices cannot be checked.
         assert_eq!(super::unknown_model(&model_option("anything", &[])), None);
+    }
+
+    #[test]
+    fn app_provider_catalog_builds_models_reasoning_and_full_access() {
+        let provider = crate::providers::Provider {
+            id: "paws".into(),
+            name: "Paws".into(),
+            base_url: "https://llm.example/v1".into(),
+            catalog_url: None,
+            api_key: String::new(),
+            env_key: String::new(),
+            default_model: "terra".into(),
+            models: vec![
+                crate::providers::Model {
+                    id: "terra".into(),
+                    name: "GPT Terra".into(),
+                    context_window: Some(500_000),
+                    max_output_tokens: Some(128_000),
+                    reasoning_levels: vec!["low".into(), "high".into()],
+                    supports_images: true,
+                },
+                crate::providers::Model {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    context_window: Some(200_000),
+                    max_output_tokens: Some(32_000),
+                    reasoning_levels: vec!["high".into(), "max".into()],
+                    supports_images: false,
+                },
+            ],
+            catalog: serde_json::Value::Null,
+        };
+        let payload = provider_catalog_payload("codex", &provider).unwrap();
+        let options = payload["configOptions"].as_array().unwrap();
+        let model = options
+            .iter()
+            .find(|option| option["id"] == "model")
+            .unwrap();
+        assert_eq!(model["currentValue"], "terra");
+        assert_eq!(model["options"].as_array().unwrap().len(), 2);
+        let reasoning = options
+            .iter()
+            .find(|option| option["id"] == "reasoning_effort")
+            .unwrap();
+        assert_eq!(reasoning["currentValue"], "high");
+        let mode = options
+            .iter()
+            .find(|option| option["id"] == "mode")
+            .unwrap();
+        assert_eq!(mode["currentValue"], "agent-full-access");
+        assert!(mode["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|choice| choice["value"] == "agent-full-access"));
+        assert_eq!(payload["models"].as_array().unwrap().len(), 4);
     }
 
     fn chunk(kind: &str, text: &str) -> serde_json::Value {
