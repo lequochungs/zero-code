@@ -16,7 +16,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -360,12 +360,55 @@ fn spawn_acp_command(
 
 async fn kill_acp_child(child: &mut Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill")
-            .args(["-TERM", &format!("-{pid}")])
-            .status();
+    if let Some(process_group) = safe_process_group(child.id()) {
+        // Never launch an external `kill` command here. Besides avoiding shell
+        // parsing, this can only ever signal the process group created for this
+        // child; PID 0 and 1 are rejected explicitly.
+        let result = unsafe { libc::kill(process_group, libc::SIGTERM) };
+        if result != 0 {
+            eprintln!(
+                "[zero-code-rust] terminating ACP process group {}: {}",
+                -process_group,
+                std::io::Error::last_os_error()
+            );
+        }
     }
     let _ = child.kill().await;
+}
+
+/// Convert a child PID into the negative PID accepted by `kill(2)` for its
+/// process group.
+///
+/// Linux treats `kill(-1, signal)` as "every process I may signal". A command
+/// launched inside a PID namespace can report PID 1 as its child PID, so blindly
+/// formatting `-{pid}` can terminate every service owned by the backend user.
+/// The group must also be distinct from our own process group.
+#[cfg(unix)]
+fn safe_process_group(pid: Option<u32>) -> Option<i32> {
+    let pid = pid?;
+    let own_pid = std::process::id();
+    let own_group = unsafe { libc::getpgrp() } as u32;
+    if pid <= 1 || pid == own_pid || pid == own_group || pid > i32::MAX as u32 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    if linux_process_group(pid)? != pid {
+        return None;
+    }
+    Some(-(pid as i32))
+}
+
+/// Read the process group from `/proc/<pid>/stat` so a stale child PID cannot
+/// make us signal an unrelated group. The command name is parenthesised and may
+/// contain spaces, so parse from its final `)`.
+#[cfg(target_os = "linux")]
+fn linux_process_group(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, fields) = stat.rsplit_once(')')?;
+    let mut fields = fields.split_whitespace();
+    fields.next()?; // state
+    fields.next()?; // parent PID
+    fields.next()?.parse().ok()
 }
 
 fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
@@ -1754,8 +1797,8 @@ impl SharedEngine {
             }
         }
         *self.last_used.lock().unwrap() = Instant::now();
-        if !self.accepting.load(Ordering::SeqCst) && self.router.lock().unwrap().sessions.is_empty()
-        {
+        if self.router.lock().unwrap().sessions.is_empty() {
+            self.accepting.store(false, Ordering::SeqCst);
             self.shutdown().await;
         }
     }
@@ -1795,7 +1838,6 @@ fn engine_key(
     provider: &str,
     command: &str,
     args: &[String],
-    cwd: &str,
     extra_env: &HashMap<String, String>,
 ) -> String {
     let mut vars: Vec<_> = extra_env.iter().collect();
@@ -1803,7 +1845,7 @@ fn engine_key(
     // Only the digest enters the pool key; credentials never appear in logs.
     format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(provider, command, args, cwd, vars)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(provider, command, args, vars)).unwrap())
     )
 }
 
@@ -2459,15 +2501,64 @@ impl ManagedAcpSession {
 static MANAGED_SESSIONS: OnceLock<Mutex<HashMap<String, Arc<ManagedAcpSession>>>> = OnceLock::new();
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PERMISSION_ID: AtomicU64 = AtomicU64::new(1);
+static AGENT_OPEN_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
+
+const MAX_AGENT_SESSIONS: usize = 4;
+
+struct AgentOpenLease;
+
+impl Drop for AgentOpenLease {
+    fn drop(&mut self) {
+        AGENT_OPEN_RESERVATIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn managed_sessions() -> &'static Mutex<HashMap<String, Arc<ManagedAcpSession>>> {
     MANAGED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn max_agent_sessions() -> usize {
+    std::env::var("ZC_MAX_AGENT_SESSIONS")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(MAX_AGENT_SESSIONS)
+}
+
+/// Reserve a live-agent slot before any adapter or MCP process starts.
+///
+/// Counting only after `session/new` returns leaves a race where several tabs
+/// all pass the capacity check and each starts an expensive process. The RAII
+/// lease closes that gap and is held until the session is registered or startup
+/// fails.
+fn reserve_agent_slot() -> Result<AgentOpenLease, String> {
+    let active = managed_sessions()
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|session| session.alive.load(Ordering::SeqCst))
+        .count();
+    let limit = max_agent_sessions();
+    loop {
+        let opening = AGENT_OPEN_RESERVATIONS.load(Ordering::SeqCst);
+        if active.saturating_add(opening) >= limit {
+            return Err(format!(
+                "The server already has {limit} live agent conversations. Open history freely, then finish or close one conversation before sending again."
+            ));
+        }
+        if AGENT_OPEN_RESERVATIONS
+            .compare_exchange(opening, opening + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return Ok(AgentOpenLease);
+        }
+    }
+}
+
 /// How long a thread may sit with nobody attached before its agent is killed.
 /// Every refresh used to leak a `codex-acp` process until the host ran out of
 /// memory (and swap), which then made new sessions crawl or hang.
-const IDLE_GRACE: Duration = Duration::from_secs(3 * 60);
+const IDLE_GRACE: Duration = Duration::from_secs(60);
 
 /// A client that sends keepalives but has gone quiet for this long is holding
 /// a half-open socket (laptop asleep, network gone); the agent is nobody's
@@ -2788,6 +2879,16 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 }
 
+                let _agent_slot = match reserve_agent_slot() {
+                    Ok(slot) => slot,
+                    Err(message) => {
+                        let _ = tx.send(
+                            serde_json::json!({ "type": "error", "message": message }).to_string(),
+                        );
+                        continue;
+                    }
+                };
+
                 let (cmd_name, args, mut extra_env) = resolve_provider_command(&provider);
                 let llm_provider = msg
                     .get("config")
@@ -2845,7 +2946,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     if acp_backend() == "sdk" {
                         let key = format!(
                             "{}:{:x}",
-                            engine_key(&provider, &cmd_name, &args, &ws.path, &extra_env),
+                            engine_key(&provider, &cmd_name, &args, &extra_env),
                             Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
                         );
                         let engine =
@@ -3324,7 +3425,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_engine_key_is_stable_and_isolates_workspace_and_credentials() {
+    fn shared_engine_key_is_stable_and_isolates_provider_credentials() {
         use super::*;
         let args = vec!["acp".to_string()];
         let env = HashMap::from([
@@ -3335,20 +3436,28 @@ mod tests {
             ("MODE".into(), "shared".into()),
             ("KEY".into(), "secret".into()),
         ]);
-        let key = engine_key("agy", "agy", &args, "/workspace/a", &env);
-        assert_eq!(
-            key,
-            engine_key("agy", "agy", &args, "/workspace/a", &reversed)
-        );
+        let key = engine_key("agy", "agy", &args, &env);
+        assert_eq!(key, engine_key("agy", "agy", &args, &reversed));
         assert!(!key.contains("secret"));
-        assert_ne!(key, engine_key("agy", "agy", &args, "/workspace/b", &env));
         let mut rotated = env.clone();
         rotated.insert("KEY".into(), "rotated".into());
-        assert_ne!(
-            key,
-            engine_key("agy", "agy", &args, "/workspace/a", &rotated)
+        assert_ne!(key, engine_key("agy", "agy", &args, &rotated));
+        assert_ne!(key, engine_key("codex", "agy", &args, &env));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_group_cleanup_never_targets_the_whole_user() {
+        use super::*;
+
+        assert_eq!(safe_process_group(None), None);
+        assert_eq!(safe_process_group(Some(0)), None);
+        assert_eq!(safe_process_group(Some(1)), None);
+        assert_eq!(safe_process_group(Some(std::process::id())), None);
+        assert_eq!(
+            safe_process_group(Some(unsafe { libc::getpgrp() } as u32)),
+            None
         );
-        assert_ne!(key, engine_key("codex", "agy", &args, "/workspace/a", &env));
     }
 
     #[tokio::test]

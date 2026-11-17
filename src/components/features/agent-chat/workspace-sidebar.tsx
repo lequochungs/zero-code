@@ -140,6 +140,7 @@ export function WorkspaceSidebar({
             entry.sessionId,
             provider,
             false,
+            true,
           );
         }
       }
@@ -188,10 +189,16 @@ export function WorkspaceSidebar({
 
     if (existingKey) {
       chat.setActive(entry.workspaceId, existingKey);
-    } else {
-      const sessionKey = `${entry.workspaceId}:${entry.sessionId}`;
-      chat.openStored(entry.workspaceId, sessionKey, entry.sessionId, provider);
     }
+    const sessionKey = existingKey ?? `${entry.workspaceId}:${entry.sessionId}`;
+    chat.openStored(
+      entry.workspaceId,
+      sessionKey,
+      entry.sessionId,
+      provider,
+      true,
+      entry.running,
+    );
     navigate("/chat");
     closeOnMobile();
   };

@@ -154,6 +154,8 @@ function emptySession(
  */
 const SESSION_KEY_PREFIX = "zero-code:chat-session:";
 const ACTIVITY_KEY_PREFIX = "zero-code:chat-activity:";
+/** Keep a recently used agent warm without pinning every opened thread forever. */
+const IDLE_SOCKET_GRACE_MS = 45_000;
 
 interface StoredSession {
   sessionId: string;
@@ -826,6 +828,7 @@ interface ChatStore {
     sessionId: string,
     provider?: AgentProviderId,
     makeActive?: boolean,
+    live?: boolean,
   ) => void;
   /** `restore: false` skips reopening the last conversation of the folder. */
   ensure: (key: string, workspaceId: string, restore?: boolean) => void;
@@ -896,6 +899,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
   const openedOnce = new Set<string>();
   /** Keepalive beats, so the server can tell a live tab from a half-open one. */
   const keepaliveTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const idleDisconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sockets we closed ourselves must not trigger the reconnect loop. */
   const intentionalCloses = new WeakSet<WebSocket>();
 
@@ -993,6 +997,66 @@ export const useChatStore = create<ChatStore>((set, get) => {
     socket.send(JSON.stringify(message));
   };
 
+  const clearIdleDisconnect = (key: string) => {
+    const timer = idleDisconnectTimers.get(key);
+    if (timer) clearTimeout(timer);
+    idleDisconnectTimers.delete(key);
+  };
+
+  const scheduleIdleDisconnect = (key: string) => {
+    clearIdleDisconnect(key);
+    const session = get().sessions[key];
+    if (
+      !session?.sessionId ||
+      session.running ||
+      session.permissions.length > 0 ||
+      session.pendingUserEchoes.length > 0
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      idleDisconnectTimers.delete(key);
+      const current = get().sessions[key];
+      const socket = sockets.get(key);
+      if (
+        !current ||
+        !socket ||
+        current.running ||
+        current.permissions.length > 0 ||
+        current.pendingUserEchoes.length > 0 ||
+        (pending.get(key)?.length ?? 0) > 0
+      ) {
+        return;
+      }
+      intentionalCloses.add(socket);
+      sockets.delete(key);
+      stopKeepalive(key);
+      socket.close();
+      update(key, (sessionNow) => ({
+        ...sessionNow,
+        connected: false,
+      }));
+    }, IDLE_SOCKET_GRACE_MS);
+    idleDisconnectTimers.set(key, timer);
+  };
+
+  const resumeStored = (key: string, sessionId: string) => {
+    const session = get().sessions[key];
+    if (!session) return;
+    if (session.connected && session.running) return;
+    clearIdleDisconnect(key);
+    connect(key);
+    send(key, {
+      type: "resume",
+      workspaceId: session.workspaceId,
+      sessionId,
+      provider: session.provider,
+      ...(Object.keys(session.config).length > 0
+        ? { config: session.config }
+        : {}),
+    });
+  };
+
   const flush = (key: string) => {
     const queue = pending.get(key);
     if (!queue?.length) return;
@@ -1053,6 +1117,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
 
   const connect = (key: string) => {
     if (sockets.has(key)) return;
+    clearIdleDisconnect(key);
     const socket = new WebSocket(socketUrl());
     sockets.set(key, socket);
 
@@ -1068,7 +1133,12 @@ export const useChatStore = create<ChatStore>((set, get) => {
         // HTTP and WebSocket can recover on different schedules. A healthy
         // socket is also a useful signal to retry a catalogue that failed
         // while the backend was unavailable.
-        get().loadConfig(key, current.provider, Boolean(current.configError));
+        // Reopened threads already have their provider selection in SQLite.
+        // Probing here before `resume` answers would incorrectly launch the
+        // engine's native catalogue and can start a second expensive adapter.
+        if (!current.sessionId || current.config.__llm_provider) {
+          get().loadConfig(key, current.provider, Boolean(current.configError));
+        }
       }
       stopKeepalive(key);
       keepaliveTimers.set(
@@ -1107,6 +1177,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
       if (sockets.get(key) !== socket) return;
       sockets.delete(key);
       stopKeepalive(key);
+      clearIdleDisconnect(key);
       const onPurpose = intentionalCloses.has(socket);
       update(key, (session) => ({
         ...session,
@@ -1118,7 +1189,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
         activity:
           session.running && !onPurpose ? "Reconnecting…" : session.activity,
       }));
-      if (!onPurpose) scheduleReconnect(key);
+      const current = get().sessions[key];
+      // Idle history should stay closed until the user sends another prompt.
+      // Reconnecting every closed history socket was the route to repeated
+      // adapter starts and the production-wide resource spike.
+      const stillNeeded =
+        current?.running || (pending.get(key)?.length ?? 0) > 0;
+      if (!onPurpose && stillNeeded) scheduleReconnect(key);
     });
     socket.addEventListener("message", (event) => {
       let message: AgentServerMessage;
@@ -1128,6 +1205,19 @@ export const useChatStore = create<ChatStore>((set, get) => {
         return;
       }
       update(key, (session) => applyMessage(session, message));
+      if (
+        message.type === "done" ||
+        (message.type === "status" &&
+          (message.status === "idle" || message.status === "ready")) ||
+        message.type === "error"
+      ) {
+        scheduleIdleDisconnect(key);
+      } else if (
+        message.type === "status" &&
+        (message.status === "spawning" || message.status === "running")
+      ) {
+        clearIdleDisconnect(key);
+      }
       if (
         message.type === "status" &&
         message.status === "ready" &&
@@ -1208,12 +1298,14 @@ export const useChatStore = create<ChatStore>((set, get) => {
       sessionId,
       provider = "codex",
       makeActive = true,
+      live = false,
     ) => {
       let session = get().sessions[key];
-      if (!session) {
+      if (!session || session.sessionId !== sessionId) {
         session = emptySession(workspaceId, provider);
-        session.running = false; // Do not assume running
-        session.activity = null;
+        session.sessionId = sessionId;
+        session.running = live;
+        session.activity = live ? "Opening conversation…" : null;
         session.resuming = sessionId;
         set({
           sessions: {
@@ -1221,6 +1313,13 @@ export const useChatStore = create<ChatStore>((set, get) => {
             [key]: session,
           },
         });
+      } else if (live && !session.running) {
+        update(key, (current) => ({
+          ...current,
+          running: true,
+          activity: "Opening conversation…",
+          resuming: sessionId,
+        }));
       }
       if (makeActive) {
         set({
@@ -1232,18 +1331,18 @@ export const useChatStore = create<ChatStore>((set, get) => {
         rememberSession(workspaceId, { sessionId, provider });
       }
 
-      connect(key);
-      // Hand the agent back the selection this thread was running, otherwise a
-      // reopened conversation silently falls back to the provider default.
-      void hydrateFromStore(key, sessionId).then((config) =>
-        send(key, {
-          type: "resume",
-          workspaceId,
-          sessionId,
-          provider,
-          ...(config ? { config } : {}),
-        }),
-      );
+      if (live) resumeStored(key, sessionId);
+      // Opening a stored thread is a read operation. SQLite owns the
+      // transcript; starting ACP is deferred until a prompt is actually sent.
+      void hydrateFromStore(key, sessionId).finally(() => {
+        const current = get().sessions[key];
+        if (!current || current.sessionId !== sessionId) return;
+        update(key, (sessionNow) => ({
+          ...sessionNow,
+          resuming: null,
+          activity: sessionNow.running ? sessionNow.activity : null,
+        }));
+      });
     },
 
     reconnect: (key) => {
@@ -1260,6 +1359,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         sockets.delete(key);
       }
       stopKeepalive(key);
+      clearIdleDisconnect(key);
       if (get().sessions[key]) connect(key);
     },
 
@@ -1286,10 +1386,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
           },
         });
       }
-      connect(key);
-
-      // Land back in the conversation that was open before the reload. The
-      // agent replays it, so nothing is copied into the app's own storage.
+      // Land back in the conversation that was open before the reload without
+      // launching an adapter. The recent-session probe will attach only when
+      // that thread is actually running; otherwise a prompt attaches lazily.
       const stored =
         restore && key === workspaceId ? storedSession(workspaceId) : null;
       const activity =
@@ -1316,19 +1415,17 @@ export const useChatStore = create<ChatStore>((set, get) => {
         update(key, (current) => ({
           ...current,
           provider: stored.provider,
+          sessionId: stored.sessionId,
           resuming: stored.sessionId,
         }));
-        // A reopened thread is history, not work in progress: read it from
-        // the store instead of spinning "Working…" until the agent replays.
-        void hydrateFromStore(key, stored.sessionId).then((config) =>
-          send(key, {
-            type: "resume",
-            workspaceId,
-            sessionId: stored.sessionId,
-            provider: stored.provider,
-            ...(config ? { config } : {}),
-          }),
-        );
+        void hydrateFromStore(key, stored.sessionId).finally(() => {
+          const current = get().sessions[key];
+          if (!current || current.sessionId !== stored.sessionId) return;
+          update(key, (sessionNow) => ({
+            ...sessionNow,
+            resuming: null,
+          }));
+        });
       }
     },
 
@@ -1355,6 +1452,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         sockets.delete(k);
         pending.delete(k);
         stopKeepalive(k);
+        clearIdleDisconnect(k);
         clearConfigRetry(k);
         configRetryAttempts.delete(k);
         configRequestIds.delete(k);
@@ -1579,13 +1677,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         historyStatus,
       }));
       rememberSession(workspaceId, { sessionId, provider });
-      connect(key);
-      send(key, {
-        type: "resume",
-        workspaceId,
-        sessionId,
-        provider,
-      });
+      resumeStored(key, sessionId);
     },
 
     setConfig: (key, configId, value) => {
@@ -1647,6 +1739,8 @@ export const useChatStore = create<ChatStore>((set, get) => {
           },
         ],
       }));
+      clearIdleDisconnect(key);
+      connect(key);
       send(key, {
         type: "start",
         provider: session.provider,
@@ -1671,6 +1765,19 @@ export const useChatStore = create<ChatStore>((set, get) => {
         get().steer(key, trimmed, files);
         return;
       }
+      clearIdleDisconnect(key);
+      connect(key);
+      // A follow-up after an idle thread was detached must attach first. The
+      // queue preserves resume-before-message ordering while the socket opens.
+      send(key, {
+        type: "resume",
+        workspaceId: session.workspaceId,
+        sessionId: session.sessionId,
+        provider: session.provider,
+        ...(Object.keys(session.config).length > 0
+          ? { config: session.config }
+          : {}),
+      });
       update(key, (current) => ({
         ...current,
         draft: "",
