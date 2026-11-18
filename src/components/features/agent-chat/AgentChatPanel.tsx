@@ -562,24 +562,7 @@ export function AgentChatPanel({
               >
                 {providerLabel(provider)}
               </span>
-            ) : (
-              <select
-                value={provider}
-                onChange={(event) =>
-                  actions.setProvider(
-                    activeKey,
-                    event.target.value as AgentProviderId,
-                  )
-                }
-                aria-label="Agent provider"
-                title="Agent provider"
-                className="max-w-20 shrink-0 cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
-              >
-                <option value="codex">Codex</option>
-                <option value="agy">AGY</option>
-                <option value="simulate">Simulated</option>
-              </select>
-            )}
+            ) : null}
             {workspace.branch ? (
               <span
                 title={workspace.branch}

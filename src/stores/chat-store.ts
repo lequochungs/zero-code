@@ -1284,15 +1284,16 @@ export const useChatStore = create<ChatStore>((set, get) => {
       const currentActiveKey =
         get().activeConversation[workspaceId] ?? workspaceId;
       const currentSession = get().sessions[currentActiveKey];
-      const nextProvider = provider ?? currentSession?.provider ?? "codex";
+      const nextProvider = provider ?? "codex";
+      const reuseConfig = currentSession?.provider === nextProvider;
       const key = `${workspaceId}:new-${Date.now()}`;
       const newSession = {
         ...emptySession(workspaceId, nextProvider),
-        configOptions: currentSession?.configOptions ?? [],
-        models: currentSession?.models ?? [],
-        config: currentSession?.config ?? {},
-        configStatus: currentSession?.configStatus ?? "idle",
-        catalogProvider: currentSession?.catalogProvider ?? null,
+        configOptions: reuseConfig ? currentSession.configOptions : [],
+        models: reuseConfig ? currentSession.models : [],
+        config: reuseConfig ? currentSession.config : {},
+        configStatus: reuseConfig ? currentSession.configStatus : "idle",
+        catalogProvider: reuseConfig ? currentSession.catalogProvider : null,
       };
       set({
         sessions: {
