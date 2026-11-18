@@ -10,6 +10,7 @@ import {
   FolderOpen,
   GitBranch,
   GitCompare,
+  Loader2,
   MessageSquarePlus,
   PanelRight,
   RefreshCw,
@@ -447,10 +448,13 @@ export function AgentChatPanel({
             ))}
 
             {running && streamingTurnId === null ? (
-              <p className="flex items-center gap-2 text-[11px] text-neutral-500">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-                {session?.activity ?? "Working…"}
-              </p>
+              <div className="flex items-center gap-2 rounded-lg border border-neutral-800/80 bg-neutral-900/40 px-3 py-1.5 text-[11px] text-neutral-300">
+                <Loader2
+                  className="h-3.5 w-3.5 animate-spin text-amber-400"
+                  aria-hidden
+                />
+                <span>{session?.activity ?? "Starting agent…"}</span>
+              </div>
             ) : null}
           </div>
         </div>

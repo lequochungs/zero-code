@@ -1906,3 +1906,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
     },
   };
 });
+
+if (typeof window !== "undefined") {
+  (window as unknown as Record<string, unknown>).__chatStore = useChatStore;
+}

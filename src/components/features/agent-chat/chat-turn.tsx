@@ -1,9 +1,18 @@
-import { useState } from "react";
-import { Bot, ChevronDown, Loader2, Wrench } from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  Loader2,
+  PencilLine,
+  Sparkles,
+  SquareTerminal,
+  XCircle,
+} from "lucide-react";
 import type { ChatEntry } from "#/stores/chat-store";
 import { cn } from "#/utils/utils";
 import { ChatMessage } from "./chat-message";
-import { ToolCallRow } from "./tool-call";
+import { ActiveToolSpotlight, ToolCallRow } from "./tool-call";
 
 export interface ChatTurn {
   id: string;
@@ -75,6 +84,88 @@ export interface ChatTurnProps {
   workspaceId?: string;
 }
 
+export type AgentTurnPhase =
+  | "starting"
+  | "thinking"
+  | "tool_calling"
+  | "responding"
+  | "idle_done"
+  | "error";
+
+export function getTurnPhase(
+  turn: ChatTurn,
+  streaming: boolean,
+  activity?: string | null,
+): {
+  phase: AgentTurnPhase;
+  label: string;
+  detail?: string;
+} {
+  const lastItem = turn.items[turn.items.length - 1];
+
+  if (!streaming) {
+    const hasError =
+      lastItem?.kind === "error" ||
+      turn.items.some(
+        (item) =>
+          item.kind === "tool" &&
+          (item.status === "failed" || (item.exitCode ?? 0) !== 0),
+      );
+    return {
+      phase: hasError ? "error" : "idle_done",
+      label: hasError ? "Failed" : "Done",
+    };
+  }
+
+  if (turn.items.length === 0) {
+    return {
+      phase: "starting",
+      label: activity?.trim() || "Starting agent…",
+    };
+  }
+
+  // Check if any tool is actively running
+  const runningTool = turn.items
+    .filter((item): item is ToolEntry => item.kind === "tool")
+    .find((tool) => tool.status === "pending" || tool.status === "in_progress");
+
+  if (runningTool) {
+    const cmd = runningTool.command ?? runningTool.title;
+    return {
+      phase: "tool_calling",
+      label: cmd ? `$ ${cmd}` : "Running tool…",
+      detail: runningTool.kindLabel || "Processing",
+    };
+  }
+
+  if (lastItem?.kind === "thought") {
+    return {
+      phase: "thinking",
+      label: "Thinking…",
+      detail: "Reasoning",
+    };
+  }
+
+  if (lastItem?.kind === "agent") {
+    return {
+      phase: "responding",
+      label: "Writing response…",
+    };
+  }
+
+  if (lastItem?.kind === "tool") {
+    return {
+      phase: "tool_calling",
+      label: "Processing result…",
+    };
+  }
+
+  return {
+    phase: "starting",
+    label: activity?.trim() || "Working…",
+  };
+}
+
 /** One prompt and the agent's response, grouped so a turn reads as a unit. */
 export function ChatTurnView({
   turn,
@@ -85,16 +176,10 @@ export function ChatTurnView({
 }: ChatTurnProps) {
   const groups = groupItems(turn.items);
   const lastItem = turn.items[turn.items.length - 1];
-  // Nothing has been emitted yet, so the store's activity string is the most
-  // specific thing we can say ("Starting codex…", "Opening conversation…").
-  const starting = streaming && turn.items.length === 0;
-  const status = streaming
-    ? starting
-      ? activity?.trim() || "Working…"
-      : "Working…"
-    : lastItem?.kind === "error"
-      ? "Failed"
-      : "Done";
+  const turnPhase = useMemo(
+    () => getTurnPhase(turn, streaming, activity),
+    [turn, streaming, activity],
+  );
 
   return (
     <div
@@ -112,28 +197,55 @@ export function ChatTurnView({
           </span>
 
           <div className="min-w-0 flex-1 space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
               <span className="font-medium text-neutral-300">
                 {providerLabel}
               </span>
               <span className="text-neutral-700" aria-hidden>
                 ·
               </span>
-              <span
-                className={cn(
-                  "flex items-center gap-1.5",
-                  streaming ? "text-amber-300" : "text-neutral-500",
-                )}
-              >
-                {streaming ? (
-                  <>
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-                    <span className="truncate">{status}</span>
-                  </>
-                ) : (
-                  status
-                )}
-              </span>
+
+              {/* Rich Phase Indicator */}
+              {turnPhase.phase === "thinking" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-[10.5px] font-medium text-purple-200 shadow-sm animate-glow-purple">
+                  <Sparkles
+                    className="h-3 w-3 animate-pulse text-purple-400"
+                    aria-hidden
+                  />
+                  <span>Thinking…</span>
+                </span>
+              ) : turnPhase.phase === "tool_calling" ? (
+                <span className="inline-flex max-w-[280px] sm:max-w-[420px] items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10.5px] font-medium text-amber-200 shadow-sm animate-glow-amber">
+                  <SquareTerminal
+                    className="h-3 w-3 shrink-0 animate-pulse text-amber-400"
+                    aria-hidden
+                  />
+                  <span className="truncate font-mono">{turnPhase.label}</span>
+                </span>
+              ) : turnPhase.phase === "responding" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-200 shadow-sm">
+                  <PencilLine
+                    className="h-3 w-3 shrink-0 animate-pulse text-emerald-400"
+                    aria-hidden
+                  />
+                  <span>Writing response…</span>
+                </span>
+              ) : turnPhase.phase === "starting" ? (
+                <span className="inline-flex items-center gap-1.5 text-neutral-400">
+                  <Loader2
+                    className="h-3 w-3 animate-spin text-neutral-500"
+                    aria-hidden
+                  />
+                  <span className="truncate">{turnPhase.label}</span>
+                </span>
+              ) : turnPhase.phase === "error" ? (
+                <span className="inline-flex items-center gap-1 font-medium text-rose-400">
+                  <XCircle className="h-3 w-3 shrink-0" aria-hidden />
+                  <span>Failed</span>
+                </span>
+              ) : (
+                <span className="text-neutral-500">Done</span>
+              )}
             </div>
 
             {groups.map((group) =>
@@ -155,9 +267,6 @@ export function ChatTurnView({
   );
 }
 
-/** Steps kept visible before the list folds — a long turn stays readable. */
-const VISIBLE_STEPS = 4;
-
 function formatTotal(ms: number): string {
   if (ms < 1000) return "<1s";
   if (ms < 60_000) return `${(ms / 1000).toFixed(0)}s`;
@@ -167,67 +276,100 @@ function formatTotal(ms: number): string {
 }
 
 /**
- * Every tool call of a turn, newest last. Long runs fold to the last few
- * steps so the transcript does not grow without bound; each row expands to
- * the command, its output and the files it touched.
+ * ToolGroup: Focuses strictly on the active running tool (spotlight view)
+ * and collapses completed/past tools into a clean, minimal summary bar.
  */
 export function ToolGroup({
   entries,
 }: {
   entries: Extract<ChatEntry, { kind: "tool" }>[];
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const tail = entries.slice(-VISIBLE_STEPS);
-  const visible = expanded
-    ? entries
-    : entries.filter(
-        (entry) => tail.includes(entry) || Boolean(entry.images?.length),
-      );
-  const hidden = Math.max(0, entries.length - visible.length);
-  const running = entries.some(
+  const [showHistory, setShowHistory] = useState(false);
+
+  // Locate the single active tool that is currently executing
+  const activeTool = entries.find(
     (entry) => entry.status === "pending" || entry.status === "in_progress",
   );
+
+  // All past completed tools (excluding the active one)
+  const completedTools = activeTool
+    ? entries.filter((e) => e.id !== activeTool.id)
+    : entries;
+
   const total = entries.reduce(
     (sum, entry) =>
       sum + Math.max(0, (entry.endedAt ?? Date.now()) - entry.startedAt),
     0,
   );
 
-  return (
-    <div className="overflow-hidden rounded-lg border border-neutral-800/70 bg-neutral-900/30">
-      <div className="flex items-center gap-1.5 border-b border-neutral-800/60 px-2.5 py-1 text-[10px] tracking-wide text-neutral-500 uppercase">
-        <Wrench className="h-3 w-3" aria-hidden />
-        <span>
-          {entries.length} step{entries.length === 1 ? "" : "s"}
-        </span>
-        <span className="text-neutral-700" aria-hidden>
-          ·
-        </span>
-        <span className="normal-case">{formatTotal(total)}</span>
-        {running ? (
-          <Loader2
-            className="ml-auto h-3 w-3 animate-spin text-amber-300"
-            aria-hidden
-          />
-        ) : null}
-      </div>
+  const completedDuration = completedTools.reduce(
+    (sum, entry) =>
+      sum + Math.max(0, (entry.endedAt ?? Date.now()) - entry.startedAt),
+    0,
+  );
 
-      {hidden > 0 && !expanded ? (
-        <button
-          type="button"
-          onClick={() => setExpanded(true)}
-          className="flex w-full cursor-pointer items-center gap-1 border-b border-neutral-800/50 px-2.5 py-1 text-[10px] text-neutral-500 hover:bg-neutral-800/40 hover:text-neutral-300"
-        >
-          <ChevronDown className="h-3 w-3" aria-hidden />
-          Show {hidden} earlier step{hidden === 1 ? "" : "s"}
-        </button>
+  // Any images from completed tools to preview inline
+  const completedImages = completedTools.flatMap((t) => t.images ?? []);
+
+  return (
+    <div className="my-2 space-y-2">
+      {/* Completed Tools Minimal Summary Pill */}
+      {completedTools.length > 0 ? (
+        <div className="overflow-hidden rounded-lg border border-neutral-800/70 bg-neutral-900/30">
+          <button
+            type="button"
+            onClick={() => setShowHistory((prev) => !prev)}
+            className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-[11px] text-neutral-400 transition-colors hover:bg-neutral-800/40 hover:text-neutral-200"
+            aria-expanded={showHistory}
+          >
+            <CheckCircle2
+              className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+              aria-hidden
+            />
+            <span className="font-medium text-neutral-300">
+              {completedTools.length} step{completedTools.length > 1 ? "s" : ""}{" "}
+              completed
+            </span>
+            <span className="text-neutral-600">·</span>
+            <span className="font-mono text-[10px] text-neutral-500">
+              {formatTotal(completedDuration || total)}
+            </span>
+            <span className="ml-auto flex items-center gap-1 text-[10px] text-neutral-500">
+              {showHistory ? "Hide steps" : "View steps"}
+              <ChevronDown
+                className={cn(
+                  "h-3 w-3 transition-transform duration-200",
+                  showHistory && "rotate-180",
+                )}
+                aria-hidden
+              />
+            </span>
+          </button>
+
+          {/* Collapsible history of past tool rows */}
+          {showHistory ? (
+            <ul className="divide-y divide-neutral-800/40 border-t border-neutral-800/60 bg-neutral-950/40">
+              {completedTools.map((entry) => (
+                <ToolCallRow key={entry.id} entry={entry} />
+              ))}
+            </ul>
+          ) : null}
+        </div>
       ) : null}
 
-      <ul className="divide-y divide-neutral-800/40">
-        {visible.map((entry) => (
-          <ToolCallRow key={entry.id} entry={entry} />
-        ))}
-      </ul>
+      {/* Active Running Tool Spotlight */}
+      {activeTool ? <ActiveToolSpotlight entry={activeTool} /> : null}
+
+      {/* If all tools finished and history is closed, but images were returned, show thumbnails */}
+      {!activeTool && !showHistory && completedImages.length > 0 ? (
+        <div className="flex flex-wrap gap-2 pt-1">
+          {completedTools
+            .filter((t) => t.images?.length)
+            .map((tool) => (
+              <ToolCallRow key={`img-preview-${tool.id}`} entry={tool} />
+            ))}
+        </div>
+      ) : null}
     </div>
   );
 }

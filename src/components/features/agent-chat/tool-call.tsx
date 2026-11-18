@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronRight,
@@ -273,5 +273,144 @@ export function ToolCallRow({ entry }: { entry: ToolEntry }) {
         </div>
       ) : null}
     </li>
+  );
+}
+
+/**
+ * High-focus spotlight card for the active running tool.
+ * Displays live elapsed time, clear command/target, and real-time streaming output ticker.
+ */
+export function ActiveToolSpotlight({ entry }: { entry: ToolEntry }) {
+  const running = isRunning(entry.status);
+  const failed = entry.status === "failed" || (entry.exitCode ?? 0) !== 0;
+  const Icon = KIND_ICONS[entry.kindLabel ?? ""] ?? Wrench;
+  const label = entry.command ?? entry.title;
+  const terminalScrollRef = useRef<HTMLDivElement>(null);
+
+  // Live duration ticker while running
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const interval = setInterval(() => setNow(Date.now()), 250);
+    return () => clearInterval(interval);
+  }, [running]);
+
+  const elapsedMs = running
+    ? Math.max(0, now - entry.startedAt)
+    : entry.endedAt
+      ? Math.max(0, entry.endedAt - entry.startedAt)
+      : 0;
+  const durationText = formatDuration(elapsedMs);
+
+  // Auto-scroll the live output terminal to the bottom as delta streams in
+  useEffect(() => {
+    const el = terminalScrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [entry.output]);
+
+  const recentLines = entry.output ? tailLines(entry.output, 6) : "";
+
+  return (
+    <div
+      data-testid="active-tool-spotlight"
+      className={cn(
+        "relative overflow-hidden rounded-xl border transition-all duration-300",
+        running
+          ? "border-amber-500/40 bg-neutral-950/90 shadow-[0_4px_20px_-4px_rgba(245,158,11,0.2)] animate-glow-amber"
+          : failed
+            ? "border-rose-500/30 bg-neutral-950/80"
+            : "border-neutral-800 bg-neutral-950/60",
+      )}
+    >
+      {/* Header bar */}
+      <div className="flex items-center gap-2 border-b border-neutral-800/80 bg-neutral-900/40 px-3 py-2 text-xs">
+        <span
+          className={cn(
+            "flex h-5 w-5 shrink-0 items-center justify-center rounded-md border",
+            running
+              ? "border-amber-500/30 bg-amber-500/10 text-amber-300"
+              : failed
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+          )}
+        >
+          <Icon className="h-3 w-3" aria-hidden />
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span
+              className="truncate font-mono text-[11px] font-medium text-neutral-200"
+              title={label}
+            >
+              {label}
+            </span>
+            {entry.kindLabel ? (
+              <span className="shrink-0 rounded bg-neutral-800 px-1.5 py-0.2 text-[9px] font-semibold tracking-wider text-neutral-400 uppercase">
+                {entry.kindLabel}
+              </span>
+            ) : null}
+          </div>
+          {entry.cwd ? (
+            <p className="truncate font-mono text-[10px] text-neutral-500">
+              in {shortPath(entry.cwd)}
+            </p>
+          ) : null}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2">
+          {running ? (
+            <span className="flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+              <span>{durationText}</span>
+            </span>
+          ) : (
+            <span className="font-mono text-[10px] text-neutral-500">
+              {durationText}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Streaming Terminal Delta Ticker */}
+      <div className="p-2.5">
+        {entry.output ? (
+          <div
+            ref={terminalScrollRef}
+            className="max-h-36 overflow-y-auto rounded-lg border border-neutral-800/80 bg-black/60 p-2 font-mono text-[10.5px] leading-4.5 text-neutral-300 shadow-inner"
+          >
+            <pre className="whitespace-pre-wrap break-all">
+              {recentLines}
+              {running ? (
+                <span className="inline-block h-3 w-1.5 translate-y-0.5 bg-amber-400 animate-cursor-blink ml-0.5" />
+              ) : null}
+            </pre>
+          </div>
+        ) : running ? (
+          <div className="flex items-center gap-2 rounded-lg border border-neutral-800/60 bg-neutral-900/30 px-3 py-2 text-[11px] text-neutral-400">
+            <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
+            <span className="italic">Running tool, waiting for output…</span>
+          </div>
+        ) : null}
+
+        {/* Visual attachments / images if returned */}
+        {entry.images?.length ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {entry.images.map((image, idx) => (
+              <ImageLightbox
+                key={`${entry.id}-active-img-${idx}`}
+                src={image.dataUrl}
+                alt={`${label} (${idx + 1})`}
+                width={480}
+                height={320}
+                buttonClassName="rounded-lg border border-neutral-800 bg-neutral-950/60"
+                imageClassName="max-h-56 w-auto object-contain"
+              />
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }

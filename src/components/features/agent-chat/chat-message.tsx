@@ -121,29 +121,70 @@ export function ChatMessage({
   }
 
   if (entry.kind === "thought") {
+    if (streaming) {
+      return (
+        <div
+          className="group relative my-2 overflow-hidden rounded-xl border border-purple-500/30 bg-purple-950/20 p-3 shadow-[0_4px_20px_-4px_rgba(168,85,247,0.18)] animate-glow-purple backdrop-blur-sm transition-all duration-300"
+          data-testid="chat-live-thought"
+        >
+          <div className="flex items-center justify-between border-b border-purple-500/20 pb-2 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-purple-200">
+              <Sparkles
+                className="h-3.5 w-3.5 animate-pulse text-purple-400"
+                aria-hidden
+              />
+              <span className="bg-gradient-to-r from-purple-200 to-purple-400 bg-clip-text font-medium text-transparent">
+                Reasoning Process
+              </span>
+            </div>
+            <span className="flex items-center gap-1.5 rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-[9px] font-semibold tracking-wider text-purple-300 uppercase">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-purple-400" />
+              Thinking
+            </span>
+          </div>
+          <div className="mt-2 max-h-48 overflow-y-auto pr-1 text-xs leading-5 italic text-purple-200/80 break-words whitespace-pre-wrap">
+            {entry.text}
+            <span className="inline-block h-3.5 w-1.5 translate-y-0.5 ml-1 bg-purple-400 animate-cursor-blink" />
+          </div>
+        </div>
+      );
+    }
+
     const preview = entry.text.trim().split("\n")[0]?.slice(0, 90) ?? "";
     return (
-      <div>
+      <div className="my-1">
         <button
           type="button"
           onClick={() => setThoughtOpen((open) => !open)}
-          className="flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-neutral-800/80 bg-neutral-900/60 px-2.5 py-1 text-[11px] text-neutral-500 hover:text-neutral-300"
+          className={cn(
+            "flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors",
+            thoughtOpen
+              ? "border-purple-500/30 bg-purple-950/30 text-purple-200"
+              : "border-neutral-800/80 bg-neutral-900/60 text-neutral-500 hover:border-neutral-700 hover:text-neutral-300",
+          )}
           aria-expanded={thoughtOpen}
         >
-          <Sparkles className="h-3 w-3 shrink-0" aria-hidden />
-          <span className="truncate">{preview || "Thinking"}</span>
+          <Sparkles
+            className="h-3 w-3 shrink-0 text-purple-400/80"
+            aria-hidden
+          />
+          <span className="truncate">
+            {thoughtOpen
+              ? "Thought process"
+              : preview || "Thought for a moment"}
+          </span>
           <ChevronDown
             className={cn(
-              "h-3 w-3 shrink-0 transition-transform",
+              "h-3 w-3 shrink-0 transition-transform duration-200",
               thoughtOpen && "rotate-180",
             )}
             aria-hidden
           />
         </button>
         {thoughtOpen ? (
-          <p className="mt-1.5 max-w-[85%] border-l border-neutral-800 pl-3 text-xs leading-5 break-words whitespace-pre-wrap text-neutral-500 italic">
+          <div className="mt-2 max-w-[90%] rounded-lg border border-purple-500/20 bg-purple-950/10 p-3 text-xs leading-relaxed italic text-purple-300/80 break-words whitespace-pre-wrap">
             {entry.text}
-          </p>
+          </div>
         ) : null}
       </div>
     );
