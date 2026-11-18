@@ -129,8 +129,8 @@ function labelFor(
  * searchable list, another picks the model. No nested selects — the list is
  * the control, and picking writes through to the live session immediately.
  *
- * Choices come from the agent's ACP `configOptions`, so this stays in step
- * with whatever the agent actually supports (and with models it adds later).
+ * Choices come from the app-managed provider catalogue or the agent's ACP
+ * `configOptions`, so this stays in step with the active engine.
  */
 export function SessionSettings({
   options,

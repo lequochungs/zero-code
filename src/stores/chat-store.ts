@@ -843,12 +843,6 @@ interface ChatStore {
   /** Fetch the agent's settings once, so the picker works before turn one. */
   loadConfig: (key: string, provider: AgentProviderId, force?: boolean) => void;
   setConfig: (key: string, configId: string, value: string) => void;
-  selectProviderModel: (
-    key: string,
-    providerId: string,
-    modelId?: string,
-    modelName?: string,
-  ) => void;
   /** Forget a value the agent no longer offers (e.g. effort on a fixed model). */
   clearConfig: (key: string, configId: string) => void;
   /** Ask the agent which conversations it has stored for this workspace. */
@@ -1543,27 +1537,6 @@ export const useChatStore = create<ChatStore>((set, get) => {
         };
       }),
 
-    selectProviderModel: (key, providerId, modelId, modelName) => {
-      const session = get().sessions[key];
-      if (!session || session.sessionId || session.running) return;
-      clearConfigRetry(key);
-      configRetryAttempts.delete(key);
-      update(key, (current) => ({
-        ...current,
-        config: {
-          __llm_provider: providerId,
-          ...(modelId ? { model: modelId } : {}),
-          ...(modelName ? { __model_name: modelName } : {}),
-        },
-        configOptions: [],
-        models: [],
-        configStatus: "idle",
-        configError: undefined,
-        catalogProvider: null,
-      }));
-      get().loadConfig(key, session.provider);
-    },
-
     loadConfig: (key, provider, force = false) => {
       const session = get().sessions[key];
       if (!session || provider === "simulate") return;
@@ -1592,7 +1565,10 @@ export const useChatStore = create<ChatStore>((set, get) => {
         configError: undefined,
         catalogProvider: catalogKey,
       }));
-      void fetchAgentConfig(provider, session.config.__llm_provider ?? "native")
+      // Omitting the provider lets the backend resolve the app's default
+      // provider. Passing "native" would spawn Codex/AGY and expose the
+      // engine's own catalogue, which is not a selectable model source here.
+      void fetchAgentConfig(provider, session.config.__llm_provider)
         .then(({ configOptions, models, llmProvider, error, retryable }) => {
           // The picker may have moved on while the probe was in flight; a
           // late answer must not relabel the newly selected provider.

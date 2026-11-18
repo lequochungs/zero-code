@@ -15,6 +15,7 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
+import { useProviders } from "#/api/providers";
 import type { WorkspaceSummary } from "#/api/workspaces";
 import { useChatStore } from "#/stores/chat-store";
 import { useShellStore } from "#/stores/shell-store";
@@ -96,6 +97,7 @@ export function AgentChatPanel({
   );
   const session = useChatStore((state) => state.sessions[activeKey]);
   const ensure = useChatStore((state) => state.ensure);
+  const llmProviders = useProviders();
   const loadConfig = useChatStore((state) => state.loadConfig);
   const markSeen = useChatStore((state) => state.markSeen);
   const toggleSidebar = useShellStore((state) => state.toggleSidebar);
@@ -127,7 +129,8 @@ export function AgentChatPanel({
   const configOptions = session?.configOptions ?? [];
   const config = session?.config ?? {};
 
-  // Ask the agent for its model list early, so the picker works on turn one.
+  // Ask the backend for the app-managed provider catalogue before the first
+  // turn. The agent engine supplies execution, while Paws supplies models.
   useEffect(() => {
     loadConfig(activeKey, session?.provider ?? "codex");
   }, [
@@ -156,14 +159,31 @@ export function AgentChatPanel({
   const modelValue = modelOption
     ? (config[modelOption.id] ?? String(modelOption.currentValue ?? ""))
     : (config.model ?? "");
-  const engineModel = modelOption?.options.find((m) => m.value === modelValue);
-  const combinedModels = (modelOption?.options ?? []).map((option) => ({
-    ...option,
-    description: option.description ?? undefined,
-  }));
+  const llmProviderId =
+    config.__llm_provider ??
+    (!session?.sessionId ? (llmProviders.default_provider ?? null) : null);
+  const llmProvider = llmProviders.providers.find(
+    (candidate) => candidate.id === llmProviderId,
+  );
+  const providerModel = llmProvider?.models.find(
+    (model) => model.id === modelValue,
+  );
+  // Engine catalogues are intentionally excluded from the chat picker. Codex
+  // and AGY execute the turn, but the app-owned provider is the only model
+  // source the user can select here.
+  const combinedModels = llmProvider
+    ? llmProvider.models.map((model) => ({
+        value: model.id,
+        name: model.name,
+        description:
+          modelOption?.options.find((option) => option.value === model.id)
+            ?.description ?? undefined,
+      }))
+    : [];
   const combinedSelection = modelValue;
-  const combinedLabel =
-    (engineModel?.name ?? config.__model_name ?? modelValue) || "Default";
+  const combinedLabel = providerModel
+    ? `${llmProvider?.name ?? "App"} · ${providerModel.name}`
+    : "No app model";
 
   const updatePinned = useCallback(() => {
     const node = scrollRef.current;

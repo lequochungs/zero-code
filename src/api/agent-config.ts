@@ -17,9 +17,9 @@ export interface AgentConfigResponse {
 }
 
 /**
- * The settings an ACP agent exposes (model, reasoning effort…). The server
- * probes the agent once and caches the answer, so this is cheap after the
- * first call.
+ * The settings an ACP agent exposes. When an app-managed provider is selected,
+ * the server returns its model catalogue directly without probing the agent.
+ * Otherwise it probes the agent once and caches the answer.
  */
 export async function fetchAgentConfig(
   provider: string,
