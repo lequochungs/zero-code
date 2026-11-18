@@ -327,6 +327,36 @@ impl Provider {
                 private_write(&catalog_path, &serde_json::to_vec(&self.catalog).unwrap())?;
             }
             let mut config = json!({"web_search":"disabled","model":selected,"model_provider":"zero_code","model_providers":{"zero_code":{"name":self.name,"base_url":self.base_url,"env_key":"ZC_PROVIDER_API_KEY","wire_api":"responses","requires_openai_auth":false}}});
+            // The isolated home owns provider credentials and sessions, but
+            // should still expose the operator's configured MCP servers.
+            // CUA is added separately through ACP's per-session mcpServers.
+            let source_home = env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
+            if let Some(source_home) = source_home {
+                let source_path = source_home.join("config.toml");
+                match fs::read_to_string(&source_path) {
+                    Ok(raw) => {
+                        let source: toml::Value = toml::from_str(&raw).map_err(|e| {
+                            format!("Invalid Codex config {}: {e}", source_path.display())
+                        })?;
+                        if let Some(servers) = source.get("mcp_servers") {
+                            if !servers.is_table() {
+                                return Err(format!(
+                                    "mcp_servers must be a table in {}",
+                                    source_path.display()
+                                ));
+                            }
+                            config["mcp_servers"] =
+                                serde_json::to_value(servers).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("Cannot read {}: {e}", source_path.display()));
+                    }
+                }
+            }
             if key.is_empty() {
                 config["model_providers"]["zero_code"]
                     .as_object_mut()
