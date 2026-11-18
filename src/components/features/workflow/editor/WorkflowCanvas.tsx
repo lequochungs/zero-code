@@ -42,43 +42,19 @@ interface WorkflowCanvasProps {
 
 const COMPACT_STEP_SPACING = 220;
 const DETAILED_STEP_SPACING = 420;
-const DETAILED_NODE_WIDTH = 288;
-const DETAILED_NODE_GAP = 72;
 
 /**
- * Older canvas versions placed nodes 220px apart in Detailed mode, while a
- * detailed card is 288px wide. Normalize only collisions on the same row so
- * existing custom layouts keep their coordinates.
+ * Positions are part of the workflow layout. Preserve persisted coordinates
+ * exactly so dragging a node in either view is stable; only nodes from older
+ * workflows without UI metadata receive generated fallback coordinates.
  */
-function normalizeDetailedPositions(
+function getInitialNodePositions(
   nodes: WorkflowNode[],
 ): Array<{ x: number; y: number }> {
-  const positions = nodes.map((node, index) => ({
+  return nodes.map((node, index) => ({
     x: node.ui?.x ?? 80 + index * DETAILED_STEP_SPACING,
     y: node.ui?.y ?? 160,
   }));
-  const rows = new Map<number, number[]>();
-
-  positions.forEach((position, index) => {
-    const row = Math.round(position.y / 24) * 24;
-    rows.set(row, [...(rows.get(row) ?? []), index]);
-  });
-
-  const minAdvance = DETAILED_NODE_WIDTH + DETAILED_NODE_GAP;
-  for (const indexes of rows.values()) {
-    const ordered = [...indexes].sort(
-      (left, right) => positions[left].x - positions[right].x || left - right,
-    );
-    for (let i = 1; i < ordered.length; i += 1) {
-      const previous = positions[ordered[i - 1]];
-      const current = positions[ordered[i]];
-      if (current.x < previous.x + minAdvance) {
-        current.x = previous.x + minAdvance;
-      }
-    }
-  }
-
-  return positions;
 }
 
 function WorkflowCanvasInner({
@@ -93,23 +69,17 @@ function WorkflowCanvasInner({
 
   // Convert workflow nodes to ReactFlow nodes
   const initialNodes: Node[] = useMemo(() => {
-    const detailedPositions = normalizeDetailedPositions(workflow.nodes || []);
+    const positions = getInitialNodePositions(workflow.nodes || []);
 
     return (workflow.nodes || []).map((node, index) => {
-      // Compact mode is a generated overview. Use one horizontal rhythm so
-      // nodes with explicit canvas coordinates cannot grow into each other.
-      const defaultX = 80 + index * COMPACT_STEP_SPACING;
-      const defaultY = 160;
-      const detailedPosition = detailedPositions[index];
-      const x = isCompact ? defaultX : detailedPosition.x;
-      const y = isCompact ? defaultY : detailedPosition.y;
+      const position = positions[index];
 
       return {
         id: node.id,
         type: node.type,
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
-        position: { x, y },
+        position,
         data: {
           ...(node as unknown as Record<string, unknown>),
           _compact: isCompact,

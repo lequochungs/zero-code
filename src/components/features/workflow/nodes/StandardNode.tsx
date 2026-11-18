@@ -246,7 +246,8 @@ export function StandardNode(props: NodeProps) {
   if (isCompact) {
     return (
       <div
-        className={`group relative flex w-[184px] min-w-[184px] max-w-[184px] items-center gap-2.5 rounded-2xl border bg-neutral-900/95 px-3 py-2 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 cursor-pointer ${
+        title="Drag node to reposition"
+        className={`group relative flex w-[184px] min-w-[184px] max-w-[184px] cursor-grab select-none items-center gap-2.5 rounded-2xl border bg-neutral-900/95 px-3 py-2 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 active:cursor-grabbing ${
           props.selected
             ? "border-sky-400 ring-2 ring-sky-400/50 scale-105 shadow-2xl"
             : `border-neutral-800 ${meta.borderColor} hover:scale-102`
@@ -303,7 +304,7 @@ export function StandardNode(props: NodeProps) {
             <button
               type="button"
               onClick={handleDeleteSelf}
-              className="opacity-0 group-hover:opacity-100 transition-opacity p-0.5 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800"
+              className="nodrag opacity-0 group-hover:opacity-100 transition-opacity p-0.5 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800"
               title="Delete this node"
             >
               <Trash2 className="h-2.5 w-2.5" />
@@ -344,7 +345,8 @@ export function StandardNode(props: NodeProps) {
 
   return (
     <div
-      className={`group relative w-72 rounded-2xl border bg-neutral-900/95 p-3.5 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 ${
+      title="Drag node to reposition"
+      className={`group relative w-72 cursor-grab select-none rounded-2xl border bg-neutral-900/95 p-3.5 text-neutral-100 shadow-xl backdrop-blur-md transition-all duration-200 active:cursor-grabbing ${
         props.selected
           ? "border-sky-400 ring-2 ring-sky-400/40 shadow-2xl scale-[1.02]"
           : `border-neutral-800 ${meta.borderColor}`
@@ -431,7 +433,7 @@ export function StandardNode(props: NodeProps) {
             <button
               type="button"
               onClick={handleDeleteSelf}
-              className="opacity-0 group-hover:opacity-100 transition-opacity p-0.5 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800"
+              className="nodrag opacity-0 group-hover:opacity-100 transition-opacity p-0.5 rounded text-neutral-400 hover:text-rose-400 hover:bg-neutral-800"
               title="Delete this node"
             >
               <Trash2 className="h-3 w-3" />
