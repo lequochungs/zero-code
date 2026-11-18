@@ -17,7 +17,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
     category: "GitHub",
     badge: "WORKTREE",
     description:
-      "Select a workspace, read the GitHub issue, require the agent label, skip existing PRs, implement in an isolated worktree, verify and publish a draft PR. Edit the Label Gate expression to use a different label. Set backend GITHUB_TOKEN and Git push credentials. Run manually with a GitHub issue payload; webhook delivery requires separate integration.",
+      "Select a workspace, read the GitHub issue, require the agent label, skip existing PRs, implement in an isolated worktree, verify and publish a draft PR. Edit the Label Gate expression to use a different label. Configure the repository in Trigger properties. Set backend GITHUB_TOKEN and Git push credentials. Triggers automatically via background polling or manually with Test Run.",
     nodesSummary: [
       "Workspace",
       "Read issue / label gate",
@@ -44,6 +44,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
           type: "trigger",
           connector: "github",
           event: "issues.opened",
+          with: { repo: "" },
           ui: { x: 80, y: 80 },
         },
         {

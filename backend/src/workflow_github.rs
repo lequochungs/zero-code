@@ -26,7 +26,7 @@ fn issue_number(params: &Value) -> Result<u64, String> {
         .filter(|number| *number > 0)
         .ok_or_else(|| "Issue number must be a positive integer".to_string())
 }
-async fn request(
+pub(crate) async fn request(
     method: reqwest::Method,
     path: &str,
     body: Option<&Value>,

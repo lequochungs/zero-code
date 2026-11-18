@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from "react";
-import { ChevronDown, ChevronUp, Plus, Trash2, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Clock, Plus, Trash2, X } from "lucide-react";
 import type { WorkflowNode } from "../../../../workflow/core/types";
 import {
   CONNECTOR_REGISTRY,
@@ -589,20 +589,104 @@ export function WorkflowPropertiesPanel({
                     </button>
                   ))}
                 </div>
+                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-[11px] leading-relaxed text-emerald-200">
+                  <div className="flex items-center gap-1.5 font-medium text-emerald-300 mb-1">
+                    <Clock className="h-3.5 w-3.5" />
+                    <span>Scheduled Cron Active</span>
+                  </div>
+                  The backend background scheduler evaluates this cron schedule
+                  every minute and triggers runs automatically.
+                </div>
               </div>
             )}
 
-            {node.connector !== "manual" && (
-              <div className="space-y-2 pt-2 border-t border-neutral-800">
-                <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
-                  This build does not subscribe to the external event. The
-                  connector and event define the expected payload for Test Run
-                  or POST
-                  <code className="mx-1 font-mono">/api/workflows/:id/run</code>
-                  until a live event receiver is configured.
-                </p>
+            {node.connector === "github" && (
+              <div className="space-y-3 pt-2 border-t border-neutral-800">
+                <div>
+                  <label
+                    htmlFor="node-github-repo"
+                    className="mb-1 block font-medium text-neutral-400"
+                  >
+                    GitHub Repository (owner/repo)
+                  </label>
+                  <input
+                    id="node-github-repo"
+                    type="text"
+                    value={String(
+                      (node.with as Record<string, unknown>)?.repo ?? "",
+                    )}
+                    onChange={(e) => {
+                      const currentWith =
+                        (node.with as Record<string, unknown>) || {};
+                      updateField("with", {
+                        ...currentWith,
+                        repo: e.target.value.trim(),
+                      });
+                    }}
+                    placeholder="e.g. facebook/react or owner/repo"
+                    className="w-full rounded border border-neutral-700 bg-neutral-950 px-2.5 py-1.5 font-mono text-xs text-neutral-200 focus:border-emerald-500 focus:outline-none"
+                  />
+                  <p className="mt-1 text-[10px] text-neutral-500">
+                    Target repository to monitor. Requires GITHUB_TOKEN or
+                    GH_TOKEN on the backend.
+                  </p>
+                </div>
+
+                {node.event === "issues.labeled" && (
+                  <div>
+                    <label
+                      htmlFor="node-github-label-filter"
+                      className="mb-1 block font-medium text-neutral-400"
+                    >
+                      Label Filter (Optional)
+                    </label>
+                    <input
+                      id="node-github-label-filter"
+                      type="text"
+                      value={String(
+                        (node.with as Record<string, unknown>)?.label ?? "",
+                      )}
+                      onChange={(e) => {
+                        const currentWith =
+                          (node.with as Record<string, unknown>) || {};
+                        updateField("with", {
+                          ...currentWith,
+                          label: e.target.value.trim(),
+                        });
+                      }}
+                      placeholder="e.g. bug, agent (leave empty for any label)"
+                      className="w-full rounded border border-neutral-700 bg-neutral-950 px-2.5 py-1.5 font-mono text-xs text-neutral-200 focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-2.5 text-[11px] leading-relaxed text-emerald-200">
+                  <div className="flex items-center gap-1.5 font-medium text-emerald-300 mb-1">
+                    <Clock className="h-3.5 w-3.5" />
+                    <span>Automated Polling Active (60s timer)</span>
+                  </div>
+                  The backend automatically polls GitHub every 60s for new
+                  events matching this repository. No webhooks or public ports
+                  required.
+                </div>
               </div>
             )}
+
+            {node.connector !== "manual" &&
+              node.connector !== "cron" &&
+              node.connector !== "github" && (
+                <div className="space-y-2 pt-2 border-t border-neutral-800">
+                  <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-2.5 text-[11px] leading-relaxed text-amber-200">
+                    This build does not subscribe to the external event. The
+                    connector and event define the expected payload for Test Run
+                    or POST
+                    <code className="mx-1 font-mono">
+                      /api/workflows/:id/run
+                    </code>
+                    until a live event receiver is configured.
+                  </p>
+                </div>
+              )}
           </>
         )}
 

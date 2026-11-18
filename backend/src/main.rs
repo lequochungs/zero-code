@@ -4,6 +4,7 @@ mod auth;
 mod cua;
 mod executor;
 mod providers;
+mod scheduler;
 mod store;
 mod terminal;
 mod workflow_git;
@@ -290,7 +291,7 @@ async fn main() {
         .route("/ws/terminal", get(terminal::ws_terminal_handler))
         .fallback(spa_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = format!("{host}:{port}");
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -306,6 +307,15 @@ async fn main() {
             tokio::time::sleep(std::time::Duration::from_secs(sweep)).await;
             acp::reap_idle_sessions();
         }
+    });
+    // Background poller & scheduler for GitHub events, cron triggers, etc.
+    let poll_interval = std::env::var("ZC_POLL_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60);
+    let sched_state = state.clone();
+    tokio::spawn(async move {
+        scheduler::run_scheduler_loop(sched_state, poll_interval).await;
     });
     // A restart used to orphan every adapter that was mid-turn: nothing ran
     // our cleanup, so the codex-acp children outlived the server. Stop them

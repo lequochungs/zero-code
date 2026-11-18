@@ -237,6 +237,14 @@ impl WorkflowStore {
               FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_chat_messages_conv ON chat_messages(conversation_id, created_at ASC);
+
+            CREATE TABLE IF NOT EXISTS workflow_poll_state (
+              workflow_id TEXT PRIMARY KEY,
+              connector TEXT NOT NULL,
+              last_cursor TEXT,
+              last_polled_at INTEGER NOT NULL,
+              FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            );
             ",
         )
         .expect("failed to initialize SQLite tables");
@@ -983,6 +991,39 @@ impl WorkflowStore {
             .execute("DELETE FROM chat_conversations WHERE id = ?1", params![id])
             .unwrap_or(0);
         affected > 0
+    }
+
+    pub fn get_poll_cursor(&self, workflow_id: &str) -> Option<(Option<String>, i64)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT last_cursor, last_polled_at FROM workflow_poll_state WHERE workflow_id = ?1",
+            params![workflow_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn update_poll_cursor(
+        &self,
+        workflow_id: &str,
+        connector: &str,
+        cursor: Option<&str>,
+        timestamp: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workflow_poll_state (workflow_id, connector, last_cursor, last_polled_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(workflow_id) DO UPDATE SET
+                connector = excluded.connector,
+                last_cursor = excluded.last_cursor,
+                last_polled_at = excluded.last_polled_at",
+            params![workflow_id, connector, cursor, timestamp],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
