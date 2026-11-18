@@ -43,12 +43,18 @@ pub struct AppState {
 }
 
 fn is_public_asset(pathname: &str) -> bool {
+    // An explicit robots.txt is served before the SPA fallback would answer it
+    // with index.html (which crawlers read as markup, not as a directive).
     pathname.starts_with("/assets/")
         || matches!(
             pathname,
             "/login" | "/favicon.svg" | "/robots.txt" | "/site.webmanifest"
         )
 }
+
+/// The whole app is a private workspace behind a session cookie, so every
+/// crawler is refused instead of being handed the SPA shell.
+const ROBOTS_TXT: &str = "User-agent: *\nDisallow: /\n";
 
 async fn auth_guard(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let pathname = req.uri().path().to_string();
@@ -136,6 +142,15 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
     }
     let pathname = req.uri().path();
     let rel = pathname.trim_start_matches('/');
+
+    if rel == "robots.txt" {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CACHE_CONTROL, "public, max-age=3600")
+            .body(Body::from(ROBOTS_TXT))
+            .unwrap_or_else(|_| (StatusCode::OK, ROBOTS_TXT).into_response());
+    }
 
     for base in [state.build_dir.join("client"), state.build_dir.clone()] {
         if !rel.is_empty() && !rel.contains("..") {
