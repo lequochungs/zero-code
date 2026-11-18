@@ -1284,16 +1284,28 @@ export const useChatStore = create<ChatStore>((set, get) => {
       const currentActiveKey =
         get().activeConversation[workspaceId] ?? workspaceId;
       const currentSession = get().sessions[currentActiveKey];
-      const nextProvider = provider ?? "codex";
-      const reuseConfig = currentSession?.provider === nextProvider;
+      const nextProvider = provider ?? currentSession?.provider ?? "codex";
+      const usedLlmProvider = Boolean(currentSession?.config.__llm_provider);
+      const config = { ...(currentSession?.config ?? {}) };
+      delete config.__llm_provider;
+      if (usedLlmProvider) {
+        delete config.model;
+        delete config.__model_name;
+      }
       const key = `${workspaceId}:new-${Date.now()}`;
       const newSession = {
         ...emptySession(workspaceId, nextProvider),
-        configOptions: reuseConfig ? currentSession.configOptions : [],
-        models: reuseConfig ? currentSession.models : [],
-        config: reuseConfig ? currentSession.config : {},
-        configStatus: reuseConfig ? currentSession.configStatus : "idle",
-        catalogProvider: reuseConfig ? currentSession.catalogProvider : null,
+        configOptions: usedLlmProvider
+          ? []
+          : (currentSession?.configOptions ?? []),
+        models: usedLlmProvider ? [] : (currentSession?.models ?? []),
+        config,
+        configStatus: usedLlmProvider
+          ? "idle"
+          : (currentSession?.configStatus ?? "idle"),
+        catalogProvider: usedLlmProvider
+          ? null
+          : (currentSession?.catalogProvider ?? null),
       };
       set({
         sessions: {
@@ -1580,11 +1592,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
         configError: undefined,
         catalogProvider: catalogKey,
       }));
-      void fetchAgentConfig(
-        provider,
-        session.config.__llm_provider ??
-          (session.sessionId ? "native" : undefined),
-      )
+      void fetchAgentConfig(provider, session.config.__llm_provider ?? "native")
         .then(({ configOptions, models, llmProvider, error, retryable }) => {
           // The picker may have moved on while the probe was in flight; a
           // late answer must not relabel the newly selected provider.

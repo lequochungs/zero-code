@@ -15,7 +15,6 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
-import { useProviders } from "#/api/providers";
 import type { WorkspaceSummary } from "#/api/workspaces";
 import { useChatStore } from "#/stores/chat-store";
 import { useShellStore } from "#/stores/shell-store";
@@ -97,7 +96,6 @@ export function AgentChatPanel({
   );
   const session = useChatStore((state) => state.sessions[activeKey]);
   const ensure = useChatStore((state) => state.ensure);
-  const llmProviders = useProviders();
   const loadConfig = useChatStore((state) => state.loadConfig);
   const markSeen = useChatStore((state) => state.markSeen);
   const toggleSidebar = useShellStore((state) => state.toggleSidebar);
@@ -154,65 +152,20 @@ export function AgentChatPanel({
   }, [loadConfig, activeKey, provider]);
   // Once a turn exists the provider is fixed for the thread.
   const started = !empty || Boolean(session?.sessionId);
-  const llmProviderId =
-    config.__llm_provider ??
-    (started ? "native" : (llmProviders.default_provider ?? "native"));
-  const llmProvider = llmProviders.providers.find(
-    (p) => p.id === llmProviderId,
-  );
   const modelOption = configOptions.find((o) => o.category === "model");
   const modelValue = modelOption
     ? (config[modelOption.id] ?? String(modelOption.currentValue ?? ""))
     : (config.model ?? "");
   const engineModel = modelOption?.options.find((m) => m.value === modelValue);
-  const registryModel = llmProvider?.models.find(
-    (m) =>
-      m.id === modelValue ||
-      m.id === engineModel?.name ||
-      m.name === engineModel?.name,
-  );
-  const modelKey = (providerId: string, model: string) =>
-    JSON.stringify([providerId, model]);
-  const combinedModels = started
-    ? (modelOption?.options ?? []).map((m) => ({
-        ...m,
-        value: modelKey(llmProviderId, m.value),
-        name: `${llmProvider?.name ?? "Engine"} · ${
-          llmProvider?.models.find(
-            (model) =>
-              model.id === m.value ||
-              model.id === m.name ||
-              model.name === m.name,
-          )?.name ?? m.name
-        }`,
+  const combinedModels = modelOption?.options.length
+    ? modelOption.options.map((option) => ({
+        ...option,
+        description: option.description ?? undefined,
       }))
-    : [
-        ...(llmProviderId === "native" && modelOption?.options.length
-          ? modelOption.options.map((m) => ({
-              ...m,
-              value: modelKey("native", m.value),
-              name: `Engine · ${m.name}`,
-            }))
-          : [
-              {
-                value: modelKey("native", ""),
-                name: "Engine configuration",
-              },
-            ]),
-        ...llmProviders.providers.flatMap((p) =>
-          p.models.map((m) => ({
-            value: modelKey(p.id, m.id),
-            name: `${p.name} · ${m.name}`,
-          })),
-        ),
-      ];
-  const combinedSelection = modelKey(
-    llmProviderId,
-    started ? modelValue : (registryModel?.id ?? modelValue),
-  );
-  const combinedLabel = `${
-    llmProvider?.name ?? (llmProviderId === "native" ? "Engine" : llmProviderId)
-  } · ${(registryModel?.name ?? engineModel?.name ?? config.__model_name ?? modelValue) || "Default"}`;
+    : [{ value: "", name: "Engine configuration" }];
+  const combinedSelection = modelValue;
+  const combinedLabel =
+    (engineModel?.name ?? config.__model_name ?? modelValue) || "Default";
 
   const updatePinned = useCallback(() => {
     const node = scrollRef.current;
@@ -517,38 +470,6 @@ export function AgentChatPanel({
                 provider !== "simulate" ? combinedSelection : undefined
               }
               modelLabel={provider !== "simulate" ? combinedLabel : undefined}
-              onSelectModel={
-                provider !== "simulate"
-                  ? (value) => {
-                      const [providerId, modelId] = JSON.parse(value) as [
-                        string,
-                        string,
-                      ];
-                      const choice = llmProviders.providers
-                        .find((p) => p.id === providerId)
-                        ?.models.find((m) => m.id === modelId);
-                      if (
-                        providerId === llmProviderId &&
-                        !session?.configError
-                      ) {
-                        const engineChoice = modelOption?.options.find(
-                          (m) =>
-                            m.value === modelId ||
-                            m.name === modelId ||
-                            m.name === choice?.name,
-                        );
-                        if (engineChoice) return engineChoice.value;
-                      }
-                      actions.selectProviderModel(
-                        activeKey,
-                        providerId,
-                        modelId,
-                        choice?.name,
-                      );
-                      return undefined;
-                    }
-                  : undefined
-              }
               onChange={(configId, value) =>
                 actions.setConfig(activeKey, configId, value)
               }
@@ -562,7 +483,24 @@ export function AgentChatPanel({
               >
                 {providerLabel(provider)}
               </span>
-            ) : null}
+            ) : (
+              <select
+                value={provider}
+                onChange={(event) =>
+                  actions.setProvider(
+                    activeKey,
+                    event.target.value as AgentProviderId,
+                  )
+                }
+                aria-label="Agent provider"
+                title="Agent provider"
+                className="max-w-20 shrink-0 cursor-pointer rounded-md border border-neutral-800 bg-neutral-900/60 px-1.5 py-1 text-[11px] text-neutral-300 hover:border-neutral-700"
+              >
+                <option value="codex">Codex</option>
+                <option value="agy">AGY</option>
+                <option value="simulate">Simulated</option>
+              </select>
+            )}
             {workspace.branch ? (
               <span
                 title={workspace.branch}
