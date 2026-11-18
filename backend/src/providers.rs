@@ -8,6 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -209,6 +210,24 @@ impl ProviderRegistry {
     }
 }
 impl Provider {
+    pub fn instructions_for_model(&self, model: &str) -> Option<&str> {
+        self.catalog
+            .get("models")
+            .and_then(Value::as_array)
+            .and_then(|models| {
+                models.iter().find(|candidate| {
+                    candidate
+                        .get("slug")
+                        .or_else(|| candidate.get("id"))
+                        .and_then(Value::as_str)
+                        == Some(model)
+                })
+            })
+            .and_then(|model| model.pointer("/model_messages/instructions_template"))
+            .and_then(Value::as_str)
+            .filter(|instructions| !instructions.trim().is_empty())
+    }
+
     fn key(&self) -> Result<String, String> {
         if !self.api_key.is_empty() {
             return Ok(self.api_key.clone());
@@ -323,10 +342,41 @@ impl Provider {
             let home = dir.join("codex");
             fs::create_dir_all(&home).map_err(|e| e.to_string())?;
             let catalog_path = home.join("models.json");
-            if self.catalog.get("models").is_some() {
-                private_write(&catalog_path, &serde_json::to_vec(&self.catalog).unwrap())?;
+            let instructions_path = home.join(format!(
+                "model-instructions-{}.md",
+                hex::encode(Sha256::digest(selected.as_bytes()))
+            ));
+            let instructions = self.instructions_for_model(selected);
+            let mut codex_catalog = self.catalog.clone();
+            if instructions.is_some() {
+                private_write(&instructions_path, instructions.unwrap().as_bytes())?;
+                // The app owns the active model's base prompt through
+                // model_instructions_file. Leaving catalog-owned prompts here
+                // makes Codex append a second, stale prompt when models change.
+                if let Some(models) = codex_catalog
+                    .get_mut("models")
+                    .and_then(Value::as_array_mut)
+                {
+                    for model in models {
+                        if let Some(messages) = model
+                            .get_mut("model_messages")
+                            .and_then(Value::as_object_mut)
+                        {
+                            messages.insert("instructions_template".into(), json!(""));
+                        }
+                        if let Some(model) = model.as_object_mut() {
+                            model.insert("use_responses_lite".into(), json!(false));
+                        }
+                    }
+                }
+            }
+            if codex_catalog.get("models").is_some() {
+                private_write(&catalog_path, &serde_json::to_vec(&codex_catalog).unwrap())?;
             }
             let mut config = json!({"web_search":"disabled","model":selected,"model_provider":"zero_code","model_providers":{"zero_code":{"name":self.name,"base_url":self.base_url,"env_key":"ZC_PROVIDER_API_KEY","wire_api":"responses","requires_openai_auth":false}}});
+            if instructions.is_some() {
+                config["model_instructions_file"] = json!(instructions_path);
+            }
             // The isolated home owns provider credentials and sessions, but
             // should still expose the operator's configured MCP servers.
             // CUA is added separately through ACP's per-session mcpServers.
@@ -694,7 +744,10 @@ mod tests {
     #[test]
     fn engines_share_credentials_and_preserve_catalog_limits() {
         let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let raw = json!({"models":[{"slug":"terra","display_name":"Terra","context_window":500000,"max_output_tokens":128000}]});
+        let raw = json!({"models":[
+            {"slug":"terra","display_name":"Terra","context_window":500000,"max_output_tokens":128000,"model_messages":{"instructions_template":"You are Terra."}},
+            {"slug":"gemini","display_name":"Gemini","context_window":1000000,"max_output_tokens":64000,"model_messages":{"instructions_template":"You are Antigravity."}}
+        ]});
         let p = Provider {
             id: "test".into(),
             name: "Test".into(),
@@ -709,9 +762,36 @@ mod tests {
         let codex = p.engine_env(&dir, "codex", None).unwrap();
         let agy = p.engine_env(&dir, "agy", None).unwrap();
         assert_eq!(codex["ZC_PROVIDER_API_KEY"], agy["AGY_LLM_GATEWAY_API_KEY"]);
+        assert!(!agy.contains_key("CODEX_CONFIG"));
+        assert!(!agy.contains_key("CODEX_HOME"));
+        assert!(!agy.contains_key("ZC_PROVIDER_API_KEY"));
         let config: Value = serde_json::from_str(&codex["CODEX_CONFIG"]).unwrap();
         assert_eq!(config["web_search"], "disabled");
         assert!(!codex["CODEX_CONFIG"].contains("test-secret"));
+        let instructions_path = config["model_instructions_file"].as_str().unwrap();
+        assert_eq!(
+            fs::read_to_string(instructions_path).unwrap(),
+            "You are Terra."
+        );
+        let runtime_catalog: Value = serde_json::from_slice(
+            &fs::read(config["model_catalog_json"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime_catalog["models"][0]["model_messages"]["instructions_template"],
+            ""
+        );
+        assert_eq!(runtime_catalog["models"][0]["use_responses_lite"], false);
+        let gemini = p.engine_env(&dir, "codex", Some("gemini")).unwrap();
+        let gemini_config: Value = serde_json::from_str(&gemini["CODEX_CONFIG"]).unwrap();
+        assert_eq!(
+            fs::read_to_string(gemini_config["model_instructions_file"].as_str().unwrap()).unwrap(),
+            "You are Antigravity."
+        );
+        assert_ne!(
+            instructions_path,
+            gemini_config["model_instructions_file"].as_str().unwrap()
+        );
         let admin: Value =
             serde_json::from_slice(&fs::read(&agy["ANTIGRAVITY_ADMIN_SETTINGS_PATH"]).unwrap())
                 .unwrap();

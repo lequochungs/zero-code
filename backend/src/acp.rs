@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     env,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -1159,8 +1159,10 @@ struct ManagedAcpSession {
     session_id: String,
     workspace_id: String,
     provider: String,
-    client: acp_sdk::SdkClient,
-    lease: tokio::sync::Mutex<Option<SessionLease>>,
+    transport: tokio::sync::Mutex<Option<SessionTransport>>,
+    prompt_lock: tokio::sync::Mutex<()>,
+    reload: SessionReloadContext,
+    materialized_model: Mutex<Option<String>>,
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
     all_updates: Arc<Mutex<Vec<serde_json::Value>>>,
     config_options: Mutex<Vec<serde_json::Value>>,
@@ -1186,6 +1188,21 @@ struct ManagedAcpSession {
     saw_ping: AtomicBool,
     /// Permission requests the agent is waiting on, keyed by our own request id.
     pending_permissions: Arc<Mutex<HashMap<String, PendingPermissionRequest>>>,
+}
+
+struct SessionTransport {
+    client: acp_sdk::SdkClient,
+    lease: SessionLease,
+}
+
+#[derive(Clone)]
+struct SessionReloadContext {
+    data_dir: PathBuf,
+    provider: Option<crate::providers::Provider>,
+    command: String,
+    args: Vec<String>,
+    cwd: String,
+    mcp_servers: Vec<serde_json::Value>,
 }
 
 /// A `session/request_permission` the agent is blocked on. The browser answers
@@ -1707,6 +1724,101 @@ async fn name_conversation(client: &acp_sdk::SdkClient, session_id: &str, text: 
 }
 
 impl ManagedAcpSession {
+    async fn client(&self) -> Result<acp_sdk::SdkClient, String> {
+        self.transport
+            .lock()
+            .await
+            .as_ref()
+            .map(|transport| transport.client.clone())
+            .ok_or_else(|| "ACP transport is not available".to_string())
+    }
+
+    fn session_hub(self: &Arc<Self>) -> SessionHub {
+        SessionHub {
+            owner: Arc::new(Mutex::new(Arc::downgrade(self))),
+            last_activity: self.last_activity.clone(),
+            subscribers: self.subscribers.clone(),
+            all_updates: self.all_updates.clone(),
+            replayed: Arc::new(Mutex::new(Vec::new())),
+            replaying: Arc::new(AtomicBool::new(true)),
+            alive: self.alive.clone(),
+            pending_permissions: self.pending_permissions.clone(),
+        }
+    }
+
+    /// Codex caches the session base prompt in the app-server process. Move
+    /// the same persisted thread to a process configured for the new model so
+    /// its actual system prompt is replaced instead of layered behind a switch
+    /// marker.
+    async fn materialize_model_prompt(self: &Arc<Self>, model: &str) -> Result<(), String> {
+        let reload = self.reload.clone();
+        let Some(provider) = reload.provider else {
+            return Ok(());
+        };
+        // AGY owns its system prompt and model switching inside the ACP
+        // session. Codex's cached base prompt is the only one that must move
+        // across app-server processes.
+        if self.provider != "codex" || provider.instructions_for_model(model).is_none() {
+            return Ok(());
+        }
+        let mut transport = self.transport.lock().await;
+        if self.materialized_model.lock().unwrap().as_deref() == Some(model) {
+            return Ok(());
+        }
+
+        let (_, _, mut extra_env) = resolve_provider_command(&self.provider);
+        extra_env.extend(provider.engine_env(&reload.data_dir, &self.provider, Some(model))?);
+        let key = format!(
+            "{}:{:x}",
+            engine_key(&self.provider, &reload.command, &reload.args, &extra_env),
+            Sha256::digest(serde_json::to_vec(&Some(&provider)).unwrap())
+        );
+        let engine =
+            shared_engine(key, &reload.command, &reload.args, &reload.cwd, &extra_env).await?;
+        let hub = self.session_hub();
+
+        if let Some(old) = transport.take() {
+            stop_session(old.lease).await;
+        }
+        let opened = engine
+            .open(
+                &hub,
+                Some(&self.session_id),
+                &reload.cwd,
+                reload.mcp_servers,
+            )
+            .await;
+        hub.replaying.store(false, Ordering::SeqCst);
+        let (res, lease) = opened?;
+        let client = lease.engine.client.clone();
+        if let Err(error) = client
+            .call_within(
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": self.session_id,
+                    "configId": "model",
+                    "value": model,
+                }),
+                Duration::from_secs(20),
+            )
+            .await
+        {
+            stop_session(lease).await;
+            return Err(format!("Could not activate model {model}: {error}"));
+        }
+        let options = normalize_config_options(res.get("configOptions"));
+        let models = normalize_models(res.get("models"));
+        if !options.is_empty() {
+            *self.config_options.lock().unwrap() = options;
+        }
+        if !models.is_empty() {
+            *self.models.lock().unwrap() = models;
+        }
+        *self.materialized_model.lock().unwrap() = Some(model.to_string());
+        *transport = Some(SessionTransport { client, lease });
+        Ok(())
+    }
+
     /// ACP may finish a prompt while background tasks keep sending updates.
     /// Persist those updates too, batching streamed chunks into one snapshot.
     fn schedule_background_flush(self: &Arc<Self>) {
@@ -1864,6 +1976,13 @@ impl ManagedAcpSession {
     /// restores its model/thinking instead of inheriting whatever the process
     /// happens to have.
     async fn apply_config(&self, config: &serde_json::Map<String, serde_json::Value>) {
+        let client = match self.client().await {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("[zero-code-rust] cannot apply config: {error}");
+                return;
+            }
+        };
         let mut keys: Vec<&String> = config.keys().collect();
         // Set model first so adapter can update dependent options like thought_level/reasoning_effort
         keys.sort_by(|a, b| {
@@ -1914,8 +2033,7 @@ impl ManagedAcpSession {
             if applied {
                 continue;
             }
-            match self
-                .client
+            match client
                 .call_within(
                     "session/set_config_option",
                     serde_json::json!({
@@ -1945,6 +2063,27 @@ impl ManagedAcpSession {
     }
 
     async fn run_prompt(self: &Arc<Self>, blocks: Vec<serde_json::Value>) {
+        let _prompt = self.prompt_lock.lock().await;
+        let requested_model = self
+            .config_map
+            .lock()
+            .unwrap()
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if let Some(model) = requested_model.as_deref() {
+            if let Err(error) = self.materialize_model_prompt(model).await {
+                self.broadcast(&serde_json::json!({ "type": "error", "message": error }));
+                return;
+            }
+        }
+        let client = match self.client().await {
+            Ok(client) => client,
+            Err(error) => {
+                self.broadcast(&serde_json::json!({ "type": "error", "message": error }));
+                return;
+            }
+        };
         // Save any autonomous continuation before assigning the next turn ID.
         self.flush_background();
         *self.turn_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
@@ -1963,8 +2102,7 @@ impl ManagedAcpSession {
         self.store
             .update_conversation_status(&self.session_id, "running");
         self.broadcast(&serde_json::json!({ "type": "status", "status": "running" }));
-        let res = self
-            .client
+        let res = client
             .call_within(
                 "session/prompt",
                 serde_json::json!({
@@ -2072,8 +2210,8 @@ impl ManagedAcpSession {
     async fn close_session(&self) {
         self.flush_background();
         self.alive.store(false, Ordering::SeqCst);
-        if let Some(lease) = self.lease.lock().await.take() {
-            stop_session(lease).await;
+        if let Some(transport) = self.transport.lock().await.take() {
+            stop_session(transport.lease).await;
         }
     }
 
@@ -2508,6 +2646,11 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 };
 
                 let (cmd_name, args, mut extra_env) = resolve_provider_command(&provider);
+                let requested_model = msg
+                    .get("config")
+                    .and_then(|config| config.get("model").or_else(|| config.get("model_id")))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
                 let llm_provider = msg
                     .get("config")
                     .and_then(|c| c.get("__llm_provider"))
@@ -2529,7 +2672,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 };
                 if let Some(p) = &selected_provider {
-                    match p.engine_env(&state.data_dir, &provider, None) {
+                    match p.engine_env(&state.data_dir, &provider, requested_model.as_deref()) {
                         Ok(vars) => extra_env.extend(vars),
                         Err(e) => {
                             let _ = tx
@@ -2557,6 +2700,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     Some(spec) => vec![serde_json::to_value(spec).unwrap_or_default()],
                     None => Vec::new(),
                 };
+                let materialized_model = requested_model
+                    .clone()
+                    .or_else(|| selected_provider.as_ref().map(|p| p.default_model.clone()));
 
                 let hub = SessionHub::new(conn_id, tx.clone());
                 hub.replaying.store(resume_sid.is_some(), Ordering::SeqCst);
@@ -2568,7 +2714,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     );
                     let engine = shared_engine(key, &cmd_name, &args, &ws.path, &extra_env).await?;
                     engine
-                        .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers)
+                        .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers.clone())
                         .await
                 }
                 .await;
@@ -2666,8 +2812,20 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         session_id: sid.clone(),
                         workspace_id: ws_id,
                         provider: provider.clone(),
-                        client,
-                        lease: tokio::sync::Mutex::new(Some(lease)),
+                        transport: tokio::sync::Mutex::new(Some(SessionTransport {
+                            client,
+                            lease,
+                        })),
+                        prompt_lock: tokio::sync::Mutex::new(()),
+                        reload: SessionReloadContext {
+                            data_dir: state.data_dir.clone(),
+                            provider: selected_provider.clone(),
+                            command: cmd_name.clone(),
+                            args: args.clone(),
+                            cwd: ws.path.clone(),
+                            mcp_servers,
+                        },
+                        materialized_model: Mutex::new(materialized_model),
                         subscribers,
                         all_updates,
                         config_options: Mutex::new(config_options.clone()),
@@ -2733,7 +2891,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             if managed.provider == "codex"
                                 && state.store.conversation_is_unnamed(&managed.session_id)
                             {
-                                name_conversation(&managed.client, &managed.session_id, text).await;
+                                if let Ok(client) = managed.client().await {
+                                    name_conversation(&client, &managed.session_id, text).await;
+                                }
                             }
                             let msg_id = format!(
                                 "user-{}",
@@ -2789,7 +2949,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if sess.provider == "codex"
                             && state.store.conversation_is_unnamed(&sess.session_id)
                         {
-                            name_conversation(&sess.client, &sess.session_id, text).await;
+                            if let Ok(client) = sess.client().await {
+                                name_conversation(&client, &sess.session_id, text).await;
+                            }
                         }
                         let msg_id = format!(
                             "user-{}",
@@ -2822,8 +2984,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     let blocks = build_prompt_blocks(&msg, "text");
                     let sess_steer = sess.clone();
                     tokio::spawn(async move {
-                        let steer_res = sess_steer
-                            .client
+                        let steer_res = match sess_steer.client().await {
+                            Ok(client) => client
                             .call(
                                 "_session/steering",
                                 serde_json::json!({
@@ -2832,7 +2994,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                     "_meta": { "steering": { "idleBehavior": "promptRequired" } }
                                 }),
                             )
-                            .await;
+                            .await,
+                            Err(error) => Err(error),
+                        };
                         let accepted = steer_res
                             .ok()
                             .and_then(|r| {
@@ -2855,14 +3019,12 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         .to_string();
                     let value = msg.get("value").cloned().unwrap_or(serde_json::Value::Null);
                     if !config_id.is_empty() && !config_id.starts_with("__") && !value.is_null() {
-                        let sess_cfg = sess.clone();
-                        tokio::spawn(async move {
-                            if let Ok(res) = sess_cfg
-                                .client
+                        if let Ok(client) = sess.client().await {
+                            if let Ok(res) = client
                                 .call(
                                     "session/set_config_option",
                                     serde_json::json!({
-                                        "sessionId": sess_cfg.session_id,
+                                        "sessionId": sess.session_id,
                                         "configId": config_id,
                                         "value": value,
                                     }),
@@ -2872,16 +3034,15 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 let config_options =
                                     normalize_config_options(res.get("configOptions"));
                                 if !config_options.is_empty() {
-                                    *sess_cfg.config_options.lock().unwrap() =
-                                        config_options.clone();
+                                    *sess.config_options.lock().unwrap() = config_options;
                                 }
-                                sess_cfg.remember_config(&config_id, &value);
-                                sess_cfg.broadcast(&serde_json::json!({
+                                sess.remember_config(&config_id, &value);
+                                sess.broadcast(&serde_json::json!({
                                     "type": "config",
-                                    "configOptions": sess_cfg.advertised_config(),
+                                    "configOptions": sess.advertised_config(),
                                 }));
                             }
-                        });
+                        }
                     }
                 }
             }
@@ -2904,10 +3065,12 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
             "ping" => {}
             "cancel" => {
                 if let Some(ref sess) = current_session {
-                    sess.client.notify(
-                        "session/cancel",
-                        serde_json::json!({ "sessionId": sess.session_id }),
-                    );
+                    if let Ok(client) = sess.client().await {
+                        client.notify(
+                            "session/cancel",
+                            serde_json::json!({ "sessionId": sess.session_id }),
+                        );
+                    }
                 }
             }
             "close" => {
