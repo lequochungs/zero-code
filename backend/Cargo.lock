@@ -2818,7 +2818,6 @@ dependencies = [
  "hex",
  "hmac",
  "jsonata-core",
- "libc",
  "rand 0.8.8",
  "reqwest",
  "rusqlite",

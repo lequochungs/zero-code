@@ -448,9 +448,9 @@ unlimited sessions.
 Detached sessions are released after `ZC_IDLE_GRACE_SECS` (default 180 seconds;
 running turns get ten times that grace). Once its last session is released, an
 engine stays warm for another grace period, then the idle sweep stops it.
-Server shutdown stops all owned engines. `WORKFLOW_ACP_BACKEND=legacy` keeps
-the previous process-per-chat transport. Workflow agent steps and CLI runs
-still use their own short-lived processes.
+Server shutdown stops all owned engines. Chat sessions share initialized engines;
+workflow agent steps use a short-lived SDK connection for each step. All ACP
+traffic uses the same `agent-client-protocol` transport.
 
 ### ACP Agent Permissions
 

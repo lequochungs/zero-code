@@ -1,10 +1,7 @@
 //! ACP transport built on the community `agent-client-protocol` SDK.
 //!
-//! The backend used to speak raw JSON-RPC over the child's stdin/stdout. That
-//! worked, but every protocol detail (request ids, error routing, cancellation,
-//! process-group teardown) was ours to keep right. The SDK crate owns the
-//! connection and the child's lifetime, so this module only has to say what
-//! goes in and what comes out.
+//! The SDK owns request ids, error routing, cancellation, and process-group
+//! teardown. This module only says what goes in and what comes out.
 //!
 //! Two things stay deliberately untyped:
 //!

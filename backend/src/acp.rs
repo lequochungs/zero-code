@@ -14,18 +14,13 @@ use std::{
     collections::HashMap,
     env,
     path::Path,
-    process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
-    sync::{mpsc, oneshot},
-};
+use tokio::sync::mpsc;
 
 use crate::{acp_sdk, cua::resolve_cua_mcp_server, AppState};
 
@@ -213,42 +208,6 @@ fn provider_catalog_payload(
     }))
 }
 
-fn catalog_rpc_error(method: &str, response: &serde_json::Value) -> Option<String> {
-    let error = response.get("error")?;
-    let message = error
-        .get("message")
-        .and_then(|value| value.as_str())
-        .or_else(|| error.as_str())
-        .unwrap_or("unknown ACP error");
-    let code = error
-        .get("code")
-        .and_then(|value| value.as_i64())
-        .map(|value| format!(" (code {value})"))
-        .unwrap_or_default();
-    // Do not attach `error.data`: bridges sometimes echo request metadata, and
-    // this response is rendered in the browser.
-    Some(format!("{method} failed: {message}{code}"))
-}
-
-async fn read_catalog_response(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    id: i64,
-) -> Result<serde_json::Value, String> {
-    loop {
-        let line = lines
-            .next_line()
-            .await
-            .map_err(|_| "ACP catalog probe could not read the adapter response".to_string())?
-            .ok_or_else(|| "ACP catalog probe exited before answering".to_string())?;
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if value.get("id").and_then(|value| value.as_i64()) == Some(id) {
-            return Ok(value);
-        }
-    }
-}
-
 async fn probe_agent_catalog(
     provider: &str,
     cmd_name: &str,
@@ -256,68 +215,50 @@ async fn probe_agent_catalog(
     cwd: &str,
     extra_env: &HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
-    let mut child = spawn_acp_command(cmd_name, args, cwd, extra_env, false)
+    let client =
+        acp_sdk::spawn(
+            cmd_name,
+            args,
+            cwd,
+            extra_env,
+            acp_sdk::Hooks {
+                on_notification: |_: String, _: serde_json::Value| {},
+                on_permission: |_: serde_json::Value,
+                                responder: agent_client_protocol::v1::Responder<
+                    serde_json::Value,
+                >| {
+                    let _ = responder.respond(permission_outcome(None));
+                },
+                on_exit: |_: String| {},
+            },
+        )
+        .await
         .map_err(|_| format!("Could not start the {provider} ACP adapter"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "ACP catalog probe could not open adapter input".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ACP catalog probe could not open adapter output".to_string())?;
-    let mut lines = BufReader::new(stdout).lines();
 
     let probe = async {
-        let init_msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": {},
-                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
-            }
-        });
-        stdin
-            .write_all(format!("{init_msg}\n").as_bytes())
+        client
+            .call_within(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {},
+                    "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
+                }),
+                CATALOG_INITIALIZE_TIMEOUT,
+            )
             .await
-            .map_err(|_| "ACP catalog probe could not initialize the adapter".to_string())?;
-        let init = tokio::time::timeout(
-            CATALOG_INITIALIZE_TIMEOUT,
-            read_catalog_response(&mut lines, 1),
-        )
-        .await
-        .map_err(|_| "ACP adapter initialization timed out".to_string())??;
-        if let Some(error) = catalog_rpc_error("initialize", &init) {
-            return Err(error);
-        }
-
-        let new_msg = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": {
-                "cwd": cwd,
-                "mcpServers": [],
-            }
-        });
-        stdin
-            .write_all(format!("{new_msg}\n").as_bytes())
+            .map_err(|err| format!("initialize failed: {err}"))?;
+        let result = client
+            .call_within(
+                "session/new",
+                serde_json::json!({
+                    "cwd": cwd,
+                    "mcpServers": [],
+                }),
+                CATALOG_SESSION_TIMEOUT,
+            )
             .await
-            .map_err(|_| "ACP catalog probe could not create a session".to_string())?;
-        let session = tokio::time::timeout(
-            CATALOG_SESSION_TIMEOUT,
-            read_catalog_response(&mut lines, 2),
-        )
-        .await
-        .map_err(|_| "ACP adapter catalog request timed out".to_string())??;
-        if let Some(error) = catalog_rpc_error("session/new", &session) {
-            return Err(error);
-        }
-        let result = session
-            .get("result")
-            .ok_or_else(|| "ACP adapter returned no result for the catalog request".to_string())?;
+            .map_err(|err| format!("session/new failed: {err}"))?;
         let config_options = normalize_config_options(result.get("configOptions"));
         if config_options.is_empty() {
             return Err("ACP adapter returned no configurable models".to_string());
@@ -330,85 +271,8 @@ async fn probe_agent_catalog(
     }
     .await;
 
-    kill_acp_child(&mut child).await;
+    client.shutdown().await;
     probe
-}
-
-fn spawn_acp_command(
-    cmd_name: &str,
-    args: &[String],
-    cwd: &str,
-    extra_env: &HashMap<String, String>,
-    piped_stderr: bool,
-) -> std::io::Result<Child> {
-    let mut cmd = Command::new(cmd_name);
-    cmd.args(args)
-        .current_dir(cwd)
-        .envs(extra_env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(if piped_stderr {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    cmd.process_group(0);
-    cmd.spawn()
-}
-
-async fn kill_acp_child(child: &mut Child) {
-    #[cfg(unix)]
-    if let Some(process_group) = safe_process_group(child.id()) {
-        // Never launch an external `kill` command here. Besides avoiding shell
-        // parsing, this can only ever signal the process group created for this
-        // child; PID 0 and 1 are rejected explicitly.
-        let result = unsafe { libc::kill(process_group, libc::SIGTERM) };
-        if result != 0 {
-            eprintln!(
-                "[zero-code-rust] terminating ACP process group {}: {}",
-                -process_group,
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-    let _ = child.kill().await;
-}
-
-/// Convert a child PID into the negative PID accepted by `kill(2)` for its
-/// process group.
-///
-/// Linux treats `kill(-1, signal)` as "every process I may signal". A command
-/// launched inside a PID namespace can report PID 1 as its child PID, so blindly
-/// formatting `-{pid}` can terminate every service owned by the backend user.
-/// The group must also be distinct from our own process group.
-#[cfg(unix)]
-fn safe_process_group(pid: Option<u32>) -> Option<i32> {
-    let pid = pid?;
-    let own_pid = std::process::id();
-    let own_group = unsafe { libc::getpgrp() } as u32;
-    if pid <= 1 || pid == own_pid || pid == own_group || pid > i32::MAX as u32 {
-        return None;
-    }
-    #[cfg(target_os = "linux")]
-    if linux_process_group(pid)? != pid {
-        return None;
-    }
-    Some(-(pid as i32))
-}
-
-/// Read the process group from `/proc/<pid>/stat` so a stale child PID cannot
-/// make us signal an unrelated group. The command name is parenthesised and may
-/// contain spaces, so parse from its final `)`.
-#[cfg(target_os = "linux")]
-fn linux_process_group(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(')')?;
-    let mut fields = fields.split_whitespace();
-    fields.next()?; // state
-    fields.next()?; // parent PID
-    fields.next()?.parse().ok()
 }
 
 fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<String, String>) {
@@ -900,201 +764,175 @@ pub async fn run_acp_agent_step(
         None => Vec::new(),
     };
 
-    let mut child = spawn_acp_command(&cmd_name, &args, &cwd_str, &extra_env, false)
-        .map_err(|e| format!("Failed to spawn {cmd_name}: {e}"))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut lines = BufReader::new(stdout).lines();
-
-    let send_rpc = async |stdin: &mut tokio::process::ChildStdin, msg: &serde_json::Value| {
-        let line = format!("{}\n", serde_json::to_string(msg).unwrap_or_default());
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())
-    };
-
-    send_rpc(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": client_capabilities(),
-                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
-            }
-        }),
-    )
-    .await?;
-
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-            if val.get("id").and_then(|v| v.as_i64()) == Some(1) {
-                break;
-            }
-        }
-    }
-
-    send_rpc(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "session/new",
-            "params": {
-                "cwd": cwd.to_string_lossy(),
-                "mcpServers": mcp_servers,
-            }
-        }),
-    )
-    .await?;
-
-    let mut session_id = String::new();
-    let mut session_result = serde_json::Value::Null;
-    let mut session_error = None;
-    while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-            if val.get("id").and_then(|v| v.as_i64()) == Some(2) {
-                if let Some(error) = rpc_error_message(&val) {
-                    session_error = Some(error);
-                } else {
-                    session_result = val.get("result").cloned().unwrap_or_default();
-                    session_id = val
-                        .get("result")
-                        .and_then(|r| r.get("sessionId"))
-                        .and_then(|s| s.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                }
-                break;
-            }
-        }
-    }
-
-    if session_id.is_empty() {
-        kill_acp_child(&mut child).await;
-        return Err(match session_error {
-            Some(error) => format!("ACP session/new failed: {error}"),
-            None => "ACP session/new did not return a sessionId".to_string(),
-        });
-    }
-
-    if let Some(desired) = desired_model {
-        let models = normalize_models(session_result.get("models"));
-        let config_options = normalize_config_options(session_result.get("configOptions"));
-        let target = models
-            .iter()
-            .find(|m| {
-                m.get("modelId").and_then(|v| v.as_str()) == Some(desired)
-                    || m.get("name").and_then(|v| v.as_str()) == Some(desired)
-            })
-            .and_then(|m| m.get("modelId"))
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                config_options
-                    .iter()
-                    .find(|c| c["id"] == "model")
-                    .and_then(|c| c["options"].as_array())
-                    .and_then(|options| {
-                        options
-                            .iter()
-                            .find(|o| o["value"] == desired || o["name"] == desired)
-                    })
-                    .and_then(|o| o["value"].as_str())
-            })
-            .unwrap_or(desired);
-        send_rpc(&mut stdin,&serde_json::json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":session_id,"configId":"model","value":target}})).await?;
-        let applied = tokio::time::timeout(Duration::from_secs(20), async {
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if value["id"] == 4 {
-                        return match rpc_error_message(&value) {
-                            Some(error) => Err(error),
-                            None => Ok(()),
-                        };
+    let collected_text = Arc::new(Mutex::new(String::new()));
+    let notifications = collected_text.clone();
+    let client =
+        acp_sdk::spawn(
+            &cmd_name,
+            &args,
+            &cwd_str,
+            &extra_env,
+            acp_sdk::Hooks {
+                on_notification: move |method: String, params: serde_json::Value| {
+                    if method != "session/update" {
+                        return;
                     }
-                }
-            }
-            Err("ACP did not answer the model selection request".to_string())
-        })
-        .await
-        .unwrap_or_else(|_| Err("ACP model selection timed out".to_string()));
-        if let Err(error) = applied {
-            kill_acp_child(&mut child).await;
-            return Err(format!(
-                "{provider} did not accept model {desired}: {error}"
-            ));
-        }
-    }
-
-    send_rpc(
-        &mut stdin,
-        &serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": prompt }],
-            }
-        }),
-    )
-    .await?;
-
-    let mut collected_text = String::new();
-    let mut stop_reason = "end_turn".to_string();
-
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if val.get("id").and_then(|v| v.as_i64()) == Some(3) {
-            if let Some(error) = rpc_error_message(&val) {
-                kill_acp_child(&mut child).await;
-                return Err(format!("ACP prompt failed: {error}"));
-            }
-            if let Some(sr) = val
-                .get("result")
-                .and_then(|r| r.get("stopReason"))
-                .and_then(|s| s.as_str())
-            {
-                stop_reason = sr.to_string();
-            }
-            break;
-        }
-        if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
-            if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                if update.get("sessionUpdate").and_then(|s| s.as_str())
-                    == Some("agent_message_chunk")
-                {
-                    if let Some(t) = update
-                        .get("content")
-                        .and_then(|c| c.get("text"))
-                        .and_then(|t| t.as_str())
+                    let Some(update) = params.get("update") else {
+                        return;
+                    };
+                    if update.get("sessionUpdate").and_then(|v| v.as_str())
+                        != Some("agent_message_chunk")
                     {
-                        collected_text.push_str(t);
+                        return;
                     }
-                }
-            }
-        }
-    }
+                    if let Some(text) = update
+                        .get("content")
+                        .and_then(|v| v.get("text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        notifications.lock().unwrap().push_str(text);
+                    }
+                },
+                on_permission: |params: serde_json::Value,
+                                responder: agent_client_protocol::v1::Responder<
+                    serde_json::Value,
+                >| {
+                    let selected = workflow_permission_option(
+                        &params,
+                        env::var("WORKFLOW_AGENT_AUTO_APPROVE").as_deref() == Ok("1"),
+                    );
+                    let _ = responder.respond(permission_outcome(selected.as_deref()));
+                },
+                on_exit: |_: String| {},
+            },
+        )
+        .await
+        .map_err(|err| format!("Failed to start {cmd_name}: {err}"))?;
 
-    kill_acp_child(&mut child).await;
-    if let Some(error) = agent_failure_message(&collected_text, &stop_reason) {
-        return Err(error);
+    let result = async {
+        client
+            .call_within(
+                "initialize",
+                serde_json::json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": client_capabilities(),
+                    "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
+                }),
+                Duration::from_secs(30),
+            )
+            .await
+            .map_err(|err| format!("ACP initialize failed: {err}"))?;
+
+        let session_result = client
+            .call_within(
+                "session/new",
+                serde_json::json!({
+                    "cwd": cwd.to_string_lossy(),
+                    "mcpServers": mcp_servers,
+                }),
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(|err| format!("ACP session/new failed: {err}"))?;
+        let session_id = session_result
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| "ACP session/new did not return a sessionId".to_string())?
+            .to_string();
+
+        if let Some(desired) = desired_model {
+            let models = normalize_models(session_result.get("models"));
+            let config_options = normalize_config_options(session_result.get("configOptions"));
+            let target = models
+                .iter()
+                .find(|model| {
+                    model.get("modelId").and_then(|v| v.as_str()) == Some(desired)
+                        || model.get("name").and_then(|v| v.as_str()) == Some(desired)
+                })
+                .and_then(|model| model.get("modelId"))
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    config_options
+                        .iter()
+                        .find(|option| option["id"] == "model")
+                        .and_then(|option| option["options"].as_array())
+                        .and_then(|options| {
+                            options.iter().find(|option| {
+                                option["value"] == desired || option["name"] == desired
+                            })
+                        })
+                        .and_then(|option| option["value"].as_str())
+                })
+                .unwrap_or(desired);
+            client
+                .call_within(
+                    "session/set_config_option",
+                    serde_json::json!({
+                        "sessionId": session_id,
+                        "configId": "model",
+                        "value": target,
+                    }),
+                    Duration::from_secs(20),
+                )
+                .await
+                .map_err(|err| format!("{provider} did not accept model {desired}: {err}"))?;
+        }
+
+        let prompt_result = client
+            .call(
+                "session/prompt",
+                serde_json::json!({
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": prompt }],
+                }),
+            )
+            .await
+            .map_err(|err| format!("ACP prompt failed: {err}"))?;
+        let stop_reason = prompt_result
+            .get("stopReason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("end_turn")
+            .to_string();
+        let text = collected_text.lock().unwrap().clone();
+        if let Some(error) = agent_failure_message(&text, &stop_reason) {
+            return Err(error);
+        }
+        if text.trim().is_empty() {
+            return Err("ACP returned no output".into());
+        }
+        Ok(serde_json::json!({
+            "text": text,
+            "stop_reason": stop_reason,
+            "provider": provider,
+            "llm_provider": selected_provider.as_ref().map(|provider| provider.id.as_str()),
+            "model": desired_model,
+        }))
     }
-    if collected_text.trim().is_empty() {
-        return Err("ACP returned no output".into());
+    .await;
+
+    client.shutdown().await;
+    result
+}
+
+fn workflow_permission_option(params: &serde_json::Value, auto_approve: bool) -> Option<String> {
+    if !auto_approve {
+        return None;
     }
-    Ok(serde_json::json!({
-        "text": collected_text,
-        "stop_reason": stop_reason,
-        "provider": provider,
-        "llm_provider": selected_provider.as_ref().map(|provider| provider.id.as_str()),
-        "model": desired_model,
-    }))
+    params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .and_then(|options| {
+            options.iter().find(|option| {
+                option
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|kind| kind.starts_with("allow"))
+            })
+        })
+        .and_then(|option| option.get("optionId"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
 }
 
 fn agent_failure_message(text: &str, stop_reason: &str) -> Option<String> {
@@ -1130,27 +968,6 @@ fn agent_failure_message(text: &str, stop_reason: &str) -> Option<String> {
     }
 }
 
-fn rpc_error_message(response: &serde_json::Value) -> Option<String> {
-    let error = response.get("error")?;
-    if let Some(message) = error.get("message").and_then(|value| value.as_str()) {
-        let code = error
-            .get("code")
-            .and_then(|value| value.as_i64())
-            .map(|value| format!(" (code {value})"))
-            .unwrap_or_default();
-        let data = error
-            .get("data")
-            .filter(|value| !value.is_null())
-            .map(|value| format!(": {value}"))
-            .unwrap_or_default();
-        return Some(format!("{message}{code}{data}"));
-    }
-    if let Some(message) = error.as_str() {
-        return Some(message.to_string());
-    }
-    Some(error.to_string())
-}
-
 pub async fn ws_agent_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -1160,58 +977,6 @@ pub async fn ws_agent_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     ws.on_upgrade(move |socket| handle_agent_socket(socket, state))
-}
-
-#[derive(Clone)]
-struct LiveAcpHandle {
-    stdin_tx: mpsc::UnboundedSender<String>,
-    pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>>,
-    next_id: Arc<AtomicU64>,
-}
-
-impl LiveAcpHandle {
-    async fn call(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending_rpcs.lock().unwrap().insert(id, tx);
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let _ = self.stdin_tx.send(payload.to_string());
-        rx.await.map_err(|_| "ACP process closed".to_string())?
-    }
-
-    /// Same as `call`, but gives up instead of leaving the UI on "Starting…".
-    async fn call_within(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-        limit: Duration,
-    ) -> Result<serde_json::Value, String> {
-        match tokio::time::timeout(limit, self.call(method, params)).await {
-            Ok(result) => result,
-            Err(_) => Err(format!(
-                "{method} did not answer within {}s",
-                limit.as_secs()
-            )),
-        }
-    }
-
-    fn notify(&self, method: &str, params: serde_json::Value) {
-        let payload = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let _ = self.stdin_tx.send(payload.to_string());
-    }
 }
 
 fn build_prompt_blocks(msg: &serde_json::Value, text_key: &str) -> Vec<serde_json::Value> {
@@ -1394,9 +1159,8 @@ struct ManagedAcpSession {
     session_id: String,
     workspace_id: String,
     provider: String,
-    pid: Option<u32>,
-    handle: AcpHandle,
-    process: tokio::sync::Mutex<Option<ProcessHandle>>,
+    client: acp_sdk::SdkClient,
+    lease: tokio::sync::Mutex<Option<SessionLease>>,
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
     all_updates: Arc<Mutex<Vec<serde_json::Value>>>,
     config_options: Mutex<Vec<serde_json::Value>>,
@@ -1423,17 +1187,8 @@ struct ManagedAcpSession {
 
 /// A `session/request_permission` the agent is blocked on. The browser answers
 /// it with `{"type":"permission"}`, or it expires and is cancelled.
-///
-/// The answer travels back through the transport that asked the question: a
-/// stdin line for the legacy connection, the parked responder for the SDK.
-enum PendingPermission {
-    Legacy {
-        rpc_id: u64,
-        reply: mpsc::UnboundedSender<String>,
-    },
-    Sdk {
-        responder: agent_client_protocol::v1::Responder<serde_json::Value>,
-    },
+struct PendingPermission {
+    respond: Box<dyn FnOnce(serde_json::Value) + Send>,
 }
 
 struct PendingPermissionRequest {
@@ -1452,30 +1207,24 @@ impl PendingPermissionRequest {
 }
 
 impl PendingPermission {
-    fn select(self, option_id: &str) {
-        match self {
-            PendingPermission::Legacy { rpc_id, reply } => {
-                let _ = reply.send(selected_permission_reply(rpc_id, option_id));
-            }
-            PendingPermission::Sdk { responder } => {
-                let _ = responder.respond(permission_outcome(Some(option_id)));
-            }
+    fn sdk(responder: agent_client_protocol::v1::Responder<serde_json::Value>) -> Self {
+        Self {
+            respond: Box::new(move |outcome| {
+                let _ = responder.respond(outcome);
+            }),
         }
+    }
+
+    fn select(self, option_id: &str) {
+        (self.respond)(permission_outcome(Some(option_id)));
     }
 
     fn cancel(self) {
-        match self {
-            PendingPermission::Legacy { rpc_id, reply } => {
-                let _ = reply.send(cancelled_permission_reply(rpc_id));
-            }
-            PendingPermission::Sdk { responder } => {
-                let _ = responder.respond(permission_outcome(None));
-            }
-        }
+        (self.respond)(permission_outcome(None));
     }
 }
 
-/// The `RequestPermissionResponse` both transports end up sending.
+/// The `RequestPermissionResponse` sent back to the ACP agent.
 fn permission_outcome(option_id: Option<&str>) -> serde_json::Value {
     match option_id {
         Some(option) => serde_json::json!({
@@ -1485,39 +1234,8 @@ fn permission_outcome(option_id: Option<&str>) -> serde_json::Value {
     }
 }
 
-/// ACP's "no decision" answer: the tool call is refused, the turn continues.
-fn cancelled_permission_reply(rpc_id: u64) -> String {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "result": { "outcome": { "outcome": "cancelled" } }
-    })
-    .to_string()
-}
-
-/// The answer the browser picked for one option.
-fn selected_permission_reply(rpc_id: u64, option_id: &str) -> String {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": rpc_id,
-        "result": {
-            "outcome": { "outcome": "selected", "optionId": option_id }
-        }
-    })
-    .to_string()
-}
-
-/// The transport used for agent processes.
-///
-/// `sdk` runs the connection through the community `agent-client-protocol`
-/// crate. `legacy` keeps the hand-rolled JSON-RPC framing for one release so a
-/// host can fall back without rebuilding.
-fn acp_backend() -> String {
-    env::var("WORKFLOW_ACP_BACKEND").unwrap_or_else(|_| "sdk".to_string())
-}
-
-/// One session's shared state. Every transport writes here, so `start`,
-/// `message`, `config` and the permission replies all read one place.
+/// One session's shared state, written by the engine router and read by the
+/// chat socket.
 #[derive(Clone)]
 struct SessionHub {
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
@@ -1562,64 +1280,14 @@ impl SessionHub {
     }
 }
 
-/// A session's handle to its agent, independent of the transport.
-#[derive(Clone)]
-struct AcpHandle {
-    inner: AcpHandleInner,
+/// A session's claim on one shared engine process.
+struct SessionLease {
+    engine: Arc<SharedEngine>,
+    session_id: String,
 }
 
-#[derive(Clone)]
-enum AcpHandleInner {
-    Legacy(LiveAcpHandle),
-    Sdk(acp_sdk::SdkClient),
-}
-
-impl AcpHandle {
-    async fn call(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        match &self.inner {
-            AcpHandleInner::Legacy(handle) => handle.call(method, params).await,
-            AcpHandleInner::Sdk(client) => client.call(method, params).await,
-        }
-    }
-
-    async fn call_within(
-        &self,
-        method: &str,
-        params: serde_json::Value,
-        limit: Duration,
-    ) -> Result<serde_json::Value, String> {
-        match &self.inner {
-            AcpHandleInner::Legacy(handle) => handle.call_within(method, params, limit).await,
-            AcpHandleInner::Sdk(client) => client.call_within(method, params, limit).await,
-        }
-    }
-
-    fn notify(&self, method: &str, params: serde_json::Value) {
-        match &self.inner {
-            AcpHandleInner::Legacy(handle) => handle.notify(method, params),
-            AcpHandleInner::Sdk(client) => client.notify(method, params),
-        }
-    }
-}
-
-/// The child process behind a session, and how to stop it.
-enum ProcessHandle {
-    Child(Child),
-    Shared {
-        engine: Arc<SharedEngine>,
-        session_id: String,
-    },
-}
-
-async fn stop_process(process: ProcessHandle) {
-    match process {
-        ProcessHandle::Child(mut child) => kill_acp_child(&mut child).await,
-        ProcessHandle::Shared { engine, session_id } => engine.release(&session_id).await,
-    }
+async fn stop_session(lease: SessionLease) {
+    lease.engine.release(&lease.session_id).await;
 }
 
 /// Transport ownership is per engine; replay, permissions and subscribers remain
@@ -1710,7 +1378,7 @@ impl SharedEngine {
         resume: Option<&str>,
         cwd: &str,
         mcp_servers: Vec<serde_json::Value>,
-    ) -> Result<(serde_json::Value, ProcessHandle), String> {
+    ) -> Result<(serde_json::Value, SessionLease), String> {
         let _guard = self.lifecycle.lock().await;
         if !self.alive.load(Ordering::SeqCst) || !self.accepting.load(Ordering::SeqCst) {
             return Err("ACP engine is unavailable; retry to reconnect".into());
@@ -1754,7 +1422,7 @@ impl SharedEngine {
                 };
                 router.bind(sid, hub.clone());
                 router.early.clear();
-                let lease = ProcessHandle::Shared {
+                let lease = SessionLease {
                     engine: self.clone(),
                     session_id: sid.into(),
                 };
@@ -1891,7 +1559,7 @@ async fn shared_engine(
                 permissions
                     .lock()
                     .unwrap()
-                    .permission(&params, PendingPermission::Sdk { responder });
+                    .permission(&params, PendingPermission::sdk(responder));
             },
             on_exit: move |message: String| {
                 exited.store(false, Ordering::SeqCst);
@@ -2007,12 +1675,12 @@ fn conversation_title(text: &str) -> String {
 /// model is not provisioned. An explicit `_session/rename` flips the adapter's
 /// title source to "explicit", which skips that generation; the same text is
 /// what SQLite already stores for the sidebar.
-async fn name_conversation(handle: &AcpHandle, session_id: &str, text: &str) {
+async fn name_conversation(client: &acp_sdk::SdkClient, session_id: &str, text: &str) {
     let title = conversation_title(text);
     if title.trim().is_empty() {
         return;
     }
-    if let Err(err) = handle
+    if let Err(err) = client
         .call_within(
             "_session/rename",
             serde_json::json!({ "sessionId": session_id, "title": title }),
@@ -2024,142 +1692,6 @@ async fn name_conversation(handle: &AcpHandle, session_id: &str, text: &str) {
         // itself, with a model call of its own), but it is worth a line.
         eprintln!("[zero-code-rust] naming session {session_id} failed: {err}");
     }
-}
-
-/// Start the adapter over our own JSON-RPC framing (the pre-SDK transport).
-fn spawn_legacy_agent(
-    cmd_name: &str,
-    args: &[String],
-    cwd: &str,
-    extra_env: &HashMap<String, String>,
-    hub: &SessionHub,
-) -> Result<(AcpHandle, ProcessHandle, Option<u32>), String> {
-    let mut child = spawn_acp_command(cmd_name, args, cwd, extra_env, true)
-        .map_err(|_| format!("Failed to spawn {cmd_name}"))?;
-    let pid = child.id();
-    let mut c_stdin = child.stdin.take().unwrap();
-    let c_stdout = child.stdout.take().unwrap();
-
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        while let Some(line) = in_rx.recv().await {
-            if c_stdin
-                .write_all(format!("{line}\n").as_bytes())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
-
-    let pending_rpcs: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<serde_json::Value, String>>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let pending_clone = pending_rpcs.clone();
-    let in_tx_perm = in_tx.clone();
-    let events = hub.clone();
-
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(c_stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
-                if val.get("method").is_none() {
-                    if let Some(waiter) = pending_clone.lock().unwrap().remove(&id) {
-                        if let Some(err) = val.get("error") {
-                            let msg = err
-                                .get("message")
-                                .and_then(|m| m.as_str())
-                                .unwrap_or("ACP error")
-                                .to_string();
-                            let _ = waiter.send(Err(msg));
-                        } else {
-                            let _ = waiter.send(Ok(val
-                                .get("result")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null)));
-                        }
-                    }
-                    continue;
-                } else if val.get("method").and_then(|m| m.as_str())
-                    == Some("session/request_permission")
-                {
-                    // Approval belongs to the person, not to us: forward the
-                    // request and wait for an answer.
-                    let params = val.get("params").cloned().unwrap_or_default();
-                    announce_permission(
-                        &events,
-                        format!("perm-{id}"),
-                        &params,
-                        PendingPermission::Legacy {
-                            rpc_id: id,
-                            reply: in_tx_perm.clone(),
-                        },
-                    );
-                    continue;
-                }
-            }
-            // Any other agent-initiated request must get a reply, or the
-            // adapter blocks forever waiting on it.
-            if let (Some(id), Some(method)) =
-                (val.get("id"), val.get("method").and_then(|m| m.as_str()))
-            {
-                if method != "session/request_permission" {
-                    let reply = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": -32601,
-                            "message": format!("Method not supported by client: {method}"),
-                        }
-                    });
-                    let _ = in_tx_perm.send(reply.to_string());
-                    continue;
-                }
-            }
-            if val.get("method").and_then(|m| m.as_str()) == Some("session/update") {
-                if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                    if is_ignored_warning_chunk(update) {
-                        continue;
-                    }
-                    if events.replaying.load(Ordering::SeqCst) {
-                        // Replay of a loaded thread: keep it as a fallback only,
-                        // never stream it live.
-                        let mut buf = events.replayed.lock().unwrap();
-                        if buf.len() < 8000 {
-                            buf.push(update.clone());
-                        }
-                        continue;
-                    }
-                    events.all_updates.lock().unwrap().push(update.clone());
-                    events.broadcast(&serde_json::json!({
-                        "type": "update",
-                        "update": update,
-                    }));
-                }
-            }
-        }
-        events.alive.store(false, Ordering::SeqCst);
-        // Fail in-flight RPCs so callers never hang on a dead adapter.
-        for (_, waiter) in pending_clone.lock().unwrap().drain() {
-            let _ = waiter.send(Err("ACP agent process exited".to_string()));
-        }
-        events.broadcast(&serde_json::json!({
-            "type": "error",
-            "message": "ACP agent process exited",
-        }));
-    });
-
-    let handle = AcpHandle {
-        inner: AcpHandleInner::Legacy(LiveAcpHandle {
-            stdin_tx: in_tx,
-            pending_rpcs,
-            next_id: Arc::new(AtomicU64::new(1)),
-        }),
-    };
-    Ok((handle, ProcessHandle::Child(child), pid))
 }
 
 impl ManagedAcpSession {
@@ -2182,7 +1714,6 @@ impl ManagedAcpSession {
                 "status": "ready",
                 "provider": self.provider,
                 "sessionId": self.session_id,
-                "pid": self.pid,
             })
             .to_string(),
         );
@@ -2320,7 +1851,7 @@ impl ManagedAcpSession {
                 continue;
             }
             match self
-                .handle
+                .client
                 .call_within(
                     "session/set_config_option",
                     serde_json::json!({
@@ -2367,7 +1898,7 @@ impl ManagedAcpSession {
             .update_conversation_status(&self.session_id, "running");
         self.broadcast(&serde_json::json!({ "type": "status", "status": "running" }));
         let res = self
-            .handle
+            .client
             .call_within(
                 "session/prompt",
                 serde_json::json!({
@@ -2472,10 +2003,10 @@ impl ManagedAcpSession {
         }
     }
 
-    async fn kill_process(&self) {
+    async fn close_session(&self) {
         self.alive.store(false, Ordering::SeqCst);
-        if let Some(process) = self.process.lock().await.take() {
-            stop_process(process).await;
+        if let Some(lease) = self.lease.lock().await.take() {
+            stop_session(lease).await;
         }
     }
 
@@ -2609,7 +2140,7 @@ pub async fn shutdown_all_sessions() {
         .drain()
         .map(|(_, session)| session)
         .collect();
-    futures_util::future::join_all(sessions.iter().map(|session| session.kill_process())).await;
+    futures_util::future::join_all(sessions.iter().map(|session| session.close_session())).await;
 }
 
 /// Kill agents nobody is attached to any more, plus sessions whose process
@@ -2655,7 +2186,7 @@ pub fn reap_idle_sessions() {
                 }
             };
             if removed {
-                sess.kill_process().await;
+                sess.close_session().await;
             }
         });
     }
@@ -2881,7 +2412,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             continue;
                         } else {
                             managed_sessions().lock().unwrap().remove(sid_to_load);
-                            sess.kill_process().await;
+                            sess.close_session().await;
                         }
                     }
                 }
@@ -2950,58 +2481,19 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                 let hub = SessionHub::new(conn_id, tx.clone());
                 hub.replaying.store(resume_sid.is_some(), Ordering::SeqCst);
                 let opened: Result<_, String> = async {
-                    if acp_backend() == "sdk" {
-                        let key = format!(
-                            "{}:{:x}",
-                            engine_key(&provider, &cmd_name, &args, &extra_env),
-                            Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
-                        );
-                        let engine =
-                            shared_engine(key, &cmd_name, &args, &ws.path, &extra_env).await?;
-                        let (res, process) = engine
-                            .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers)
-                            .await?;
-                        let handle = AcpHandle {
-                            inner: AcpHandleInner::Sdk(engine.client.clone()),
-                        };
-                        Ok((res, handle, process, None))
-                    } else {
-                        let (handle, process, pid) =
-                            spawn_legacy_agent(&cmd_name, &args, &ws.path, &extra_env, &hub)?;
-                        let result = async {
-                            handle.call_within("initialize", serde_json::json!({
-                                "protocolVersion": 1, "clientCapabilities": client_capabilities(),
-                                "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" },
-                            }), Duration::from_secs(30)).await?;
-                            if let Some(sid) = &resume_sid {
-                                handle.call_within("session/load", serde_json::json!({
-                                    "sessionId": sid, "cwd": ws.path, "mcpServers": mcp_servers,
-                                }), Duration::from_secs(60)).await
-                            } else {
-                                handle
-                                    .call_within(
-                                        "session/new",
-                                        serde_json::json!({
-                                            "cwd": ws.path, "mcpServers": mcp_servers,
-                                        }),
-                                        Duration::from_secs(60),
-                                    )
-                                    .await
-                            }
-                        }
-                        .await;
-                        match result {
-                            Ok(res) => Ok((res, handle, process, pid)),
-                            Err(err) => {
-                                stop_process(process).await;
-                                Err(err)
-                            }
-                        }
-                    }
+                    let key = format!(
+                        "{}:{:x}",
+                        engine_key(&provider, &cmd_name, &args, &extra_env),
+                        Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
+                    );
+                    let engine = shared_engine(key, &cmd_name, &args, &ws.path, &extra_env).await?;
+                    engine
+                        .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers)
+                        .await
                 }
                 .await;
                 hub.replaying.store(false, Ordering::SeqCst);
-                let (res, handle, process, pid) = match opened {
+                let (res, lease) = match opened {
                     Ok(opened) => opened,
                     Err(message) => {
                         let _ = tx.send(
@@ -3087,13 +2579,13 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         "idle",
                     );
 
+                    let client = lease.engine.client.clone();
                     let managed = Arc::new(ManagedAcpSession {
                         session_id: sid.clone(),
                         workspace_id: ws_id,
                         provider: provider.clone(),
-                        pid,
-                        handle,
-                        process: tokio::sync::Mutex::new(Some(process)),
+                        client,
+                        lease: tokio::sync::Mutex::new(Some(lease)),
                         subscribers,
                         all_updates,
                         config_options: Mutex::new(config_options.clone()),
@@ -3131,7 +2623,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         "status": "ready",
                         "provider": provider,
                         "sessionId": sid,
-                        "pid": pid,
                     }));
 
                     // Apply the caller's saved selection before advertising
@@ -3156,7 +2647,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             if managed.provider == "codex"
                                 && state.store.conversation_is_unnamed(&managed.session_id)
                             {
-                                name_conversation(&managed.handle, &managed.session_id, text).await;
+                                name_conversation(&managed.client, &managed.session_id, text).await;
                             }
                             let msg_id = format!(
                                 "user-{}",
@@ -3212,7 +2703,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         if sess.provider == "codex"
                             && state.store.conversation_is_unnamed(&sess.session_id)
                         {
-                            name_conversation(&sess.handle, &sess.session_id, text).await;
+                            name_conversation(&sess.client, &sess.session_id, text).await;
                         }
                         let msg_id = format!(
                             "user-{}",
@@ -3246,7 +2737,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     let sess_steer = sess.clone();
                     tokio::spawn(async move {
                         let steer_res = sess_steer
-                            .handle
+                            .client
                             .call(
                                 "_session/steering",
                                 serde_json::json!({
@@ -3281,7 +2772,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         let sess_cfg = sess.clone();
                         tokio::spawn(async move {
                             if let Ok(res) = sess_cfg
-                                .handle
+                                .client
                                 .call(
                                     "session/set_config_option",
                                     serde_json::json!({
@@ -3327,7 +2818,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
             "ping" => {}
             "cancel" => {
                 if let Some(ref sess) = current_session {
-                    sess.handle.notify(
+                    sess.client.notify(
                         "session/cancel",
                         serde_json::json!({ "sessionId": sess.session_id }),
                     );
@@ -3346,7 +2837,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             sessions.remove(&sess.session_id);
                         }
                     }
-                    sess.kill_process().await;
+                    sess.close_session().await;
                 }
                 let _ = tx.send(serde_json::json!({ "type": "closed" }).to_string());
             }
@@ -3393,7 +2884,9 @@ pub async fn delete_chat_conversation(
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_failure_message, provider_catalog_payload, rpc_error_message, turn_rows};
+    use super::{
+        agent_failure_message, provider_catalog_payload, turn_rows, workflow_permission_option,
+    };
 
     #[test]
     fn shared_engine_routes_updates_and_replay_by_session_id() {
@@ -3464,21 +2957,6 @@ mod tests {
         assert_eq!(parse_agent_session_limit(Some("8")), Some(8));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn process_group_cleanup_never_targets_the_whole_user() {
-        use super::*;
-
-        assert_eq!(safe_process_group(None), None);
-        assert_eq!(safe_process_group(Some(0)), None);
-        assert_eq!(safe_process_group(Some(1)), None);
-        assert_eq!(safe_process_group(Some(std::process::id())), None);
-        assert_eq!(
-            safe_process_group(Some(unsafe { libc::getpgrp() } as u32)),
-            None
-        );
-    }
-
     #[tokio::test]
     async fn shared_permissions_stay_with_their_chat_and_unknown_sessions_are_cancelled() {
         use super::*;
@@ -3491,11 +2969,16 @@ mod tests {
         router.bind("a", a.clone());
         router.bind("b", b.clone());
         for (sid, rpc_id) in [("a", 10), ("b", 20), ("unknown", 30)] {
+            let reply = reply.clone();
             router.permission(
                 &serde_json::json!({ "sessionId": sid, "options": [] }),
-                PendingPermission::Legacy {
-                    rpc_id,
-                    reply: reply.clone(),
+                PendingPermission {
+                    respond: Box::new(move |outcome| {
+                        let _ = reply.send(serde_json::json!({
+                            "id": rpc_id,
+                            "outcome": outcome["outcome"].clone(),
+                        }));
+                    }),
                 },
             );
         }
@@ -3525,15 +3008,14 @@ mod tests {
             .remove(req_b["requestId"].as_str().unwrap())
             .unwrap()
             .cancel();
-        let responses: Vec<serde_json::Value> = (0..3)
-            .map(|_| serde_json::from_str(&replies.try_recv().unwrap()).unwrap())
-            .collect();
+        let responses: Vec<serde_json::Value> =
+            (0..3).map(|_| replies.try_recv().unwrap()).collect();
         assert_eq!(responses[0]["id"], 30);
-        assert_eq!(responses[0]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(responses[0]["outcome"]["outcome"], "cancelled");
         assert_eq!(responses[1]["id"], 10);
-        assert_eq!(responses[1]["result"]["outcome"]["optionId"], "allow");
+        assert_eq!(responses[1]["outcome"]["optionId"], "allow");
         assert_eq!(responses[2]["id"], 20);
-        assert_eq!(responses[2]["result"]["outcome"]["outcome"], "cancelled");
+        assert_eq!(responses[2]["outcome"]["outcome"], "cancelled");
     }
 
     fn model_option(model: &str, choices: &[&str]) -> Vec<serde_json::Value> {
@@ -3721,19 +3203,17 @@ mod tests {
     }
 
     #[test]
-    fn rpc_errors_keep_provider_diagnostics() {
-        let response = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "error": {
-                "code": -32000,
-                "message": "Model rejected the request",
-                "data": { "status": 403, "model": "gpt-6.1-sol" }
-            }
+    fn workflow_permissions_require_explicit_auto_approve() {
+        let request = serde_json::json!({
+            "options": [
+                { "optionId": "deny", "kind": "reject_once" },
+                { "optionId": "allow", "kind": "allow_once" }
+            ]
         });
-        let error = rpc_error_message(&response).expect("RPC error");
-        assert!(error.contains("Model rejected the request"));
-        assert!(error.contains("code -32000"));
-        assert!(error.contains("\"status\":403"));
+        assert_eq!(workflow_permission_option(&request, false), None);
+        assert_eq!(
+            workflow_permission_option(&request, true),
+            Some("allow".to_string())
+        );
     }
 }

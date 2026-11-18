@@ -37,13 +37,12 @@ before committing.
   `session/update` events. The Agent Console in the canvas opens a WebSocket at
   `/ws/agent` (start, follow-up prompt, cancel, permission replies).
 - The client side of ACP is the community `agent-client-protocol` crate
-  (`backend/src/acp_sdk.rs`), not hand-rolled JSON-RPC: the crate owns the
-  connection, request/response pairing, replies to agent-initiated requests,
-  and the child's process group. Payloads stay untyped on purpose —
+  (`backend/src/acp_sdk.rs`): the crate owns the connection, request/response
+  pairing, replies to agent-initiated requests, and the child's process group.
+  Chat sessions and short-lived workflow agent steps use this transport.
+  Payloads stay untyped on purpose —
   `codex-acp` adds `models` to `session/new` and exposes `_session/steering`,
-  which the published schema would drop. `WORKFLOW_ACP_BACKEND=legacy` brings
-  the old framing back for a host that needs to compare; anything else (the
-  default) uses the SDK. The adapter is launched as
+  which the published schema would drop. The adapter is launched as
   `sh -c 'cd <workspace> && exec <adapter>'` because the SDK has no working
   directory option; `exec` keeps the process group intact for shutdown.
 - Agents are killed on SIGTERM/SIGINT (`shutdown_all_sessions`) and on idle
