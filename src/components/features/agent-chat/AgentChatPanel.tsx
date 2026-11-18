@@ -157,12 +157,10 @@ export function AgentChatPanel({
     ? (config[modelOption.id] ?? String(modelOption.currentValue ?? ""))
     : (config.model ?? "");
   const engineModel = modelOption?.options.find((m) => m.value === modelValue);
-  const combinedModels = modelOption?.options.length
-    ? modelOption.options.map((option) => ({
-        ...option,
-        description: option.description ?? undefined,
-      }))
-    : [{ value: "", name: "Engine configuration" }];
+  const combinedModels = (modelOption?.options ?? []).map((option) => ({
+    ...option,
+    description: option.description ?? undefined,
+  }));
   const combinedSelection = modelValue;
   const combinedLabel =
     (engineModel?.name ?? config.__model_name ?? modelValue) || "Default";
