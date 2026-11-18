@@ -2503,13 +2503,15 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PERMISSION_ID: AtomicU64 = AtomicU64::new(1);
 static AGENT_OPEN_RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
 
-const MAX_AGENT_SESSIONS: usize = 4;
-
-struct AgentOpenLease;
+struct AgentOpenLease {
+    reserved: bool,
+}
 
 impl Drop for AgentOpenLease {
     fn drop(&mut self) {
-        AGENT_OPEN_RESERVATIONS.fetch_sub(1, Ordering::SeqCst);
+        if self.reserved {
+            AGENT_OPEN_RESERVATIONS.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -2517,12 +2519,13 @@ fn managed_sessions() -> &'static Mutex<HashMap<String, Arc<ManagedAcpSession>>>
     MANAGED_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn max_agent_sessions() -> usize {
-    std::env::var("ZC_MAX_AGENT_SESSIONS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
+fn parse_agent_session_limit(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|value| value.parse::<usize>().ok())
         .filter(|limit| *limit > 0)
-        .unwrap_or(MAX_AGENT_SESSIONS)
+}
+
+fn max_agent_sessions() -> Option<usize> {
+    parse_agent_session_limit(std::env::var("ZC_MAX_AGENT_SESSIONS").ok().as_deref())
 }
 
 /// Reserve a live-agent slot before any adapter or MCP process starts.
@@ -2530,15 +2533,19 @@ fn max_agent_sessions() -> usize {
 /// Counting only after `session/new` returns leaves a race where several tabs
 /// all pass the capacity check and each starts an expensive process. The RAII
 /// lease closes that gap and is held until the session is registered or startup
-/// fails.
+/// fails. No concurrency cap is applied unless the operator sets
+/// `ZC_MAX_AGENT_SESSIONS`; shared engines and the idle reaper bound process
+/// lifetime without imposing an arbitrary per-user conversation limit.
 fn reserve_agent_slot() -> Result<AgentOpenLease, String> {
+    let Some(limit) = max_agent_sessions() else {
+        return Ok(AgentOpenLease { reserved: false });
+    };
     let active = managed_sessions()
         .lock()
         .unwrap()
         .values()
         .filter(|session| session.alive.load(Ordering::SeqCst))
         .count();
-    let limit = max_agent_sessions();
     loop {
         let opening = AGENT_OPEN_RESERVATIONS.load(Ordering::SeqCst);
         if active.saturating_add(opening) >= limit {
@@ -2550,7 +2557,7 @@ fn reserve_agent_slot() -> Result<AgentOpenLease, String> {
             .compare_exchange(opening, opening + 1, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            return Ok(AgentOpenLease);
+            return Ok(AgentOpenLease { reserved: true });
         }
     }
 }
@@ -3443,6 +3450,18 @@ mod tests {
         rotated.insert("KEY".into(), "rotated".into());
         assert_ne!(key, engine_key("agy", "agy", &args, &rotated));
         assert_ne!(key, engine_key("codex", "agy", &args, &env));
+    }
+
+    #[test]
+    fn agent_session_limit_is_opt_in() {
+        use super::*;
+
+        assert_eq!(parse_agent_session_limit(None), None);
+        assert_eq!(parse_agent_session_limit(Some("")), None);
+        assert_eq!(parse_agent_session_limit(Some("0")), None);
+        assert_eq!(parse_agent_session_limit(Some("-1")), None);
+        assert_eq!(parse_agent_session_limit(Some("invalid")), None);
+        assert_eq!(parse_agent_session_limit(Some("8")), Some(8));
     }
 
     #[cfg(unix)]

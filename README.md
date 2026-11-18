@@ -358,6 +358,7 @@ All configuration is handled through environment variables:
 | `ZC_WORKSPACE_ROOT`           | unset                                         | Default root directory for creating or resolving workspaces   |
 | `WORKFLOW_ACP_CODEX_CMD`      | `npx -y @agentclientprotocol/codex-acp@2.5.0` | Command to launch the Codex ACP adapter                       |
 | `WORKFLOW_ACP_AGY_CMD`        | `agy acp`                                     | Command to launch the AGY ACP adapter                         |
+| `ZC_MAX_AGENT_SESSIONS`       | unset (unlimited)                             | Optional per-server cap on concurrent live agent conversations |
 | `AGY_LLM_GATEWAY_URL`         | unset                                         | Custom LLM Gateway URL for AGY (e.g. `http://127.0.0.1:18877`) |
 | `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | unset                                       | Wire protocol for AGY gateway (e.g. `openai`)                 |
 | `AGY_LLM_GATEWAY_API_KEY`     | unset                                         | API key for AGY gateway authorization                         |
@@ -431,14 +432,18 @@ to newly launched engine processes; running sessions keep their connection.
 The environment-only AGY setup below remains available for deployments that
 prefer native engine configuration.
 
-The Rust backend shares one ACP engine process across chats in the same
-workspace using the same engine, launch command and provider configuration.
-Each chat has its own ACP session, model, permissions, transcript and cancel
-requests. New sessions reuse the initialized engine; closing one chat releases
-only that session. A provider or catalog change selects a new engine for new
-chats while existing chats finish on their current engine. A process failure
-affects its sessions; reopening a saved chat launches a replacement and reloads
-its history.
+The Rust backend shares one ACP engine process across chats using the same
+engine, launch command and provider configuration. Each chat has its own ACP
+session, model, permissions, transcript and cancel requests. New sessions reuse
+the initialized engine; closing one chat releases only that session. A provider
+or catalog change selects a new engine for new chats while existing chats finish
+on their current engine. A process failure affects its sessions; reopening a
+saved chat launches a replacement and reloads its history.
+
+There is no default conversation limit. Operators of constrained hosts can set
+`ZC_MAX_AGENT_SESSIONS` to a positive integer to reject additional starts after
+that many live agent conversations; leave it unset or set it to `0` for
+unlimited sessions.
 
 Detached sessions are released after `ZC_IDLE_GRACE_SECS` (default 180 seconds;
 running turns get ten times that grace). Once its last session is released, an
