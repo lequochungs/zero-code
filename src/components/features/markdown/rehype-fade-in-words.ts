@@ -9,6 +9,29 @@ export const STREAM_WORD_FADE_MS = 280;
 const SKIP_TAGS = new Set(["pre", "code", "svg", "math", "script", "style"]);
 
 /**
+ * A single update that reveals more than this many characters is a burst, not
+ * a stream: a fast model hands us whole sentences between two frames.
+ *
+ * Fading a burst is what made text look missing — every word of the sentence
+ * started its 280ms fade at the same instant, so a fast reply spent most of its
+ * life near 0.15 opacity and only looked complete after a reload (a finished
+ * message is never faded). A burst is shown at once instead; the fade is kept
+ * for chunks that really do arrive word by word.
+ */
+export const STREAM_FADE_BURST_CHARS = 24;
+
+/**
+ * How much trailing text may be mid-fade at one time.
+ *
+ * The fade exists to draw the eye to the *newest* words, but at a fast stream
+ * rate dozens of chunks are still fading at once — with a 280ms fade and a
+ * ~10ms chunk that is a whole paragraph sitting at low opacity, which reads as
+ * "the text is missing" until a reload renders it without the animation.
+ * Older text is treated as already shown, so at most one line or so is faint.
+ */
+export const STREAM_FADE_WINDOW_CHARS = 90;
+
+/**
  * Records when each part of a streamed text was revealed, so a word's fade can
  * be resumed where it was rather than restarted when its element is re-created
  * (a streamed block is re-mounted when the block before it is frozen).
@@ -21,13 +44,26 @@ export class RevealClock {
   /** The text now shown is `length` long. */
   advance(length: number, at = performance.now()) {
     if (length > this.length) {
-      this.segments.push({ start: this.length, at });
+      // A burst is recorded as already finished, so none of it fades.
+      const burst = length - this.length > STREAM_FADE_BURST_CHARS;
+      this.segments.push({
+        start: this.length,
+        at: burst ? at - STREAM_WORD_FADE_MS : at,
+      });
       this.length = length;
     }
     // Segments whose fade is over no longer need a time.
     while (
       this.segments.length > 0 &&
       at - this.segments[0].at >= STREAM_WORD_FADE_MS
+    ) {
+      this.segments.shift();
+    }
+    // Text further back than one window is not "new" any more: drop its
+    // timing so it renders at full opacity instead of joining the fade.
+    while (
+      this.segments.length > 1 &&
+      this.segments[0].start < this.length - STREAM_FADE_WINDOW_CHARS
     ) {
       this.segments.shift();
     }

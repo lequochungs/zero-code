@@ -142,10 +142,16 @@ code {
 }
 
 /* Words of a streamed reply fade in as they are revealed. The duration must
-   match STREAM_WORD_FADE_MS in rehype-fade-in-words.ts. */
+   match STREAM_WORD_FADE_MS in rehype-fade-in-words.ts.
+
+   The fade starts high on purpose. A fast model delivers many chunks inside
+   one fade, so a low starting opacity left most of the reply unreadable while
+   it streamed — it only looked complete after a reload, which renders the
+   finished message without the animation. Starting at 0.6 keeps the "new
+   words" shimmer without ever hiding the text. */
 @keyframes stream-word-fade {
   from {
-    opacity: 0.15;
+    opacity: 0.6;
   }
   to {
     opacity: 1;
