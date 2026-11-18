@@ -1174,6 +1174,9 @@ struct ManagedAcpSession {
     /// Index into `all_updates` where the current turn started.
     turn_start: Mutex<usize>,
     turn_id: Mutex<String>,
+    background_flush_scheduled: AtomicBool,
+    background_dirty: AtomicBool,
+    last_activity: Arc<Mutex<Instant>>,
     /// When the last client detached; `None` while a client is attached.
     idle_since: Mutex<Option<std::time::Instant>>,
     /// Last time this connection heard from its client (any frame, incl. ping).
@@ -1238,6 +1241,8 @@ fn permission_outcome(option_id: Option<&str>) -> serde_json::Value {
 /// chat socket.
 #[derive(Clone)]
 struct SessionHub {
+    owner: Arc<Mutex<std::sync::Weak<ManagedAcpSession>>>,
+    last_activity: Arc<Mutex<Instant>>,
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
     all_updates: Arc<Mutex<Vec<serde_json::Value>>>,
     replayed: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -1249,6 +1254,8 @@ struct SessionHub {
 impl SessionHub {
     fn new(conn_id: u64, tx: mpsc::UnboundedSender<String>) -> Self {
         Self {
+            owner: Arc::new(Mutex::new(std::sync::Weak::new())),
+            last_activity: Arc::new(Mutex::new(Instant::now())),
             subscribers: Arc::new(Mutex::new(vec![(conn_id, tx)])),
             all_updates: Arc::new(Mutex::new(Vec::new())),
             replayed: Arc::new(Mutex::new(Vec::new())),
@@ -1275,8 +1282,13 @@ impl SessionHub {
             }
             return;
         }
+        *self.last_activity.lock().unwrap() = Instant::now();
         self.all_updates.lock().unwrap().push(update.clone());
         self.broadcast(&serde_json::json!({ "type": "update", "update": update }));
+        let owner = self.owner.lock().unwrap().upgrade();
+        if let Some(owner) = owner {
+            owner.schedule_background_flush();
+        }
     }
 }
 
@@ -1695,6 +1707,58 @@ async fn name_conversation(client: &acp_sdk::SdkClient, session_id: &str, text: 
 }
 
 impl ManagedAcpSession {
+    /// ACP may finish a prompt while background tasks keep sending updates.
+    /// Persist those updates too, batching streamed chunks into one snapshot.
+    fn schedule_background_flush(self: &Arc<Self>) {
+        if *self.status.lock().unwrap() != "idle" {
+            return;
+        }
+        self.background_dirty.store(true, Ordering::SeqCst);
+        if self.background_flush_scheduled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Some(session) = session.upgrade() {
+                session
+                    .background_flush_scheduled
+                    .store(false, Ordering::SeqCst);
+                if session.alive.load(Ordering::SeqCst) && *session.status.lock().unwrap() == "idle"
+                {
+                    session.flush_background();
+                }
+            }
+        });
+    }
+
+    fn flush_background(&self) {
+        if self.background_dirty.swap(false, Ordering::SeqCst) {
+            self.flush_turn(false);
+        }
+    }
+
+    fn has_pending_tools(&self) -> bool {
+        let start = *self.turn_start.lock().unwrap();
+        let updates = self.all_updates.lock().unwrap();
+        let mut tools = HashMap::new();
+        for update in updates.iter().skip(start) {
+            if matches!(
+                update["sessionUpdate"].as_str(),
+                Some("tool_call" | "tool_call_update")
+            ) {
+                if let (Some(id), Some(status)) =
+                    (update["toolCallId"].as_str(), update["status"].as_str())
+                {
+                    tools.insert(id, status);
+                }
+            }
+        }
+        tools
+            .values()
+            .any(|status| matches!(*status, "pending" | "in_progress"))
+    }
+
     fn broadcast(&self, payload: &serde_json::Value) {
         let s = payload.to_string();
         let mut subs = self.subscribers.lock().unwrap();
@@ -1881,6 +1945,8 @@ impl ManagedAcpSession {
     }
 
     async fn run_prompt(self: &Arc<Self>, blocks: Vec<serde_json::Value>) {
+        // Save any autonomous continuation before assigning the next turn ID.
+        self.flush_background();
         *self.turn_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
         {
             let len = self.all_updates.lock().unwrap().len();
@@ -2004,6 +2070,7 @@ impl ManagedAcpSession {
     }
 
     async fn close_session(&self) {
+        self.flush_background();
         self.alive.store(false, Ordering::SeqCst);
         if let Some(lease) = self.lease.lock().await.take() {
             stop_session(lease).await;
@@ -2017,15 +2084,15 @@ impl ManagedAcpSession {
         if !self.subscribers.lock().unwrap().is_empty() {
             return false;
         }
-        let limit = if *self.status.lock().unwrap() == "running" {
+        let limit = if *self.status.lock().unwrap() == "running" || self.has_pending_tools() {
             idle_grace().saturating_mul(10)
         } else {
             idle_grace()
         };
-        self.idle_since
-            .lock()
-            .unwrap()
-            .is_some_and(|since| now.duration_since(since) >= limit)
+        self.idle_since.lock().unwrap().is_some_and(|since| {
+            let last_activity = *self.last_activity.lock().unwrap();
+            now.duration_since(since.max(last_activity)) >= limit
+        })
     }
 }
 
@@ -2237,7 +2304,20 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let mut current_session: Option<Arc<ManagedAcpSession>> = None;
 
-    while let Some(Ok(Message::Text(raw))) = ws_receiver.next().await {
+    while let Some(Ok(frame)) = ws_receiver.next().await {
+        let raw = match frame {
+            Message::Text(raw) => raw,
+            Message::Close(_) => break,
+            // Axum replies to protocol pings automatically. A control frame
+            // must not detach the chat or stop its background updates.
+            Message::Ping(_) | Message::Pong(_) => {
+                if let Some(ref sess) = current_session {
+                    *sess.last_seen.lock().unwrap() = Instant::now();
+                }
+                continue;
+            }
+            _ => continue,
+        };
         let Ok(mut msg) = serde_json::from_str::<serde_json::Value>(&raw) else {
             let _ = tx.send(
                 serde_json::json!({ "type": "error", "message": "Invalid JSON message" })
@@ -2503,6 +2583,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     }
                 };
                 let SessionHub {
+                    owner,
+                    last_activity,
                     subscribers,
                     all_updates,
                     replayed,
@@ -2607,11 +2689,15 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         config_map: Mutex::new(internal_cfg),
                         turn_start: Mutex::new(0),
                         turn_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
+                        background_flush_scheduled: AtomicBool::new(false),
+                        background_dirty: AtomicBool::new(false),
+                        last_activity,
                         idle_since: Mutex::new(None),
                         last_seen: Mutex::new(std::time::Instant::now()),
                         saw_ping: AtomicBool::new(false),
                         pending_permissions,
                     });
+                    *owner.lock().unwrap() = Arc::downgrade(&managed);
 
                     managed_sessions()
                         .lock()
