@@ -13,6 +13,10 @@ export default [
     route("chat", "routes/chat.tsx"),
     route("workflows", "routes/workflows-list.tsx"),
     route("workflows/:workflowId", "routes/workflow-editor.tsx"),
+    route("monitor", "routes/monitor.tsx", { id: "monitor" }),
+    route("monitor/:runId", "routes/monitor.tsx", {
+      id: "monitor-run",
+    }),
     route("*", "routes/not-found.tsx"),
   ]),
 ] satisfies RouteConfig;

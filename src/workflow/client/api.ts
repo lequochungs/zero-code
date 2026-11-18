@@ -191,7 +191,7 @@ export async function resolveGate(
   approved: boolean,
   comment?: string,
 ): Promise<{ success: boolean; run?: RunItem }> {
-  const res = await fetch(`${API_BASE}/api/gates/${gateId}/resolve`, {
+  const res = await fetch(`/api/gates/${gateId}/resolve`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ approved, comment }),
@@ -201,4 +201,159 @@ export async function resolveGate(
     throw new Error(err.error || "Failed to resolve gate");
   }
   return (await res.json()) as { success: boolean; run?: RunItem };
+}
+
+// --- Run monitor -----------------------------------------------------------
+
+export type RunStatus = RunItem["status"];
+export type StepStatus = RunStepItem["status"];
+
+export interface MonitorStepPoint {
+  id: number;
+  node_id: string;
+  step_index: number;
+  status: StepStatus;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+  duration_ms: number | null;
+}
+
+export interface MonitorNodeRef {
+  id: string;
+  type: string | null;
+  name: string | null;
+  ui?: { x: number; y: number } | null;
+}
+
+export interface MonitorRunSummary {
+  id: string;
+  workflow_id: string;
+  workflow_name: string;
+  workflow_version: number;
+  status: RunStatus;
+  item_key: string | null;
+  triggered_by: string;
+  error: string | null;
+  started_at: number;
+  finished_at: number | null;
+  duration_ms: number | null;
+  live_ms: number | null;
+  step_count: number;
+  node_count: number;
+  visited_nodes: string[];
+  nodes: MonitorNodeRef[];
+  steps: MonitorStepPoint[];
+  active_step: {
+    node_id: string;
+    step_index: number;
+    started_at: number;
+    elapsed_ms: number;
+  } | null;
+  waiting_step: {
+    node_id: string;
+    step_index: number;
+    started_at: number;
+  } | null;
+  failed_step: {
+    node_id: string;
+    step_index: number;
+    error: string | null;
+    started_at: number;
+  } | null;
+  last_step: { node_id: string; status: StepStatus; step_index: number } | null;
+}
+
+export interface MonitorWorkflowOption {
+  id: string;
+  name: string;
+  enabled: boolean;
+  version: number;
+}
+
+export interface MonitorGate {
+  id: string;
+  run_id: string;
+  node_id: string;
+  prompt: string;
+  channel: string;
+  status: GateItem["status"];
+}
+
+export interface MonitorSnapshot {
+  generated_at: number;
+  runs: MonitorRunSummary[];
+  totals: Record<string, number>;
+  today: Record<string, number>;
+  workflows: MonitorWorkflowOption[];
+  gates: MonitorGate[];
+}
+
+export interface MonitorRunDetail {
+  run: RunItem;
+  summary: MonitorRunSummary;
+  steps: RunStepItem[];
+  gates: GateItem[];
+  edges: Array<{ from: string; to: string; when?: string }>;
+  workflow: Workflow | null;
+  now: number;
+}
+
+export interface MonitorFilters {
+  workflowId?: string;
+  status?: string;
+  limit?: number;
+}
+
+function monitorQuery(filters?: MonitorFilters): string {
+  const query = new URLSearchParams();
+  if (filters?.workflowId) query.set("workflow_id", filters.workflowId);
+  if (filters?.status && filters.status !== "all")
+    query.set("status", filters.status);
+  if (filters?.limit) query.set("limit", String(filters.limit));
+  return query.toString();
+}
+
+export async function fetchMonitorSnapshot(
+  filters?: MonitorFilters,
+): Promise<MonitorSnapshot> {
+  const res = await fetch(`/api/monitor?${monitorQuery(filters)}`);
+  if (!res.ok) throw new Error("Failed to load the run monitor");
+  return (await res.json()) as MonitorSnapshot;
+}
+
+export async function fetchMonitorRun(
+  runId: string,
+): Promise<MonitorRunDetail> {
+  const res = await fetch(`/api/monitor/runs/${runId}`);
+  if (!res.ok) throw new Error(`Failed to load run ${runId}`);
+  return (await res.json()) as MonitorRunDetail;
+}
+
+/**
+ * Live monitor feed. EventSource reconnects on its own, so the caller only has
+ * to close it. Resolves to an unsubscribe function.
+ */
+export function openMonitorStream(
+  filters: MonitorFilters | undefined,
+  handlers: {
+    onSnapshot: (snapshot: MonitorSnapshot) => void;
+    onStateChange?: (state: "live" | "reconnecting") => void;
+  },
+): () => void {
+  const source = new EventSource(
+    `/api/monitor/stream?${monitorQuery(filters)}`,
+  );
+  source.addEventListener("snapshot", (event) => {
+    try {
+      handlers.onSnapshot(
+        JSON.parse((event as MessageEvent).data) as MonitorSnapshot,
+      );
+      handlers.onStateChange?.("live");
+    } catch {
+      // A malformed frame is dropped; the next tick replaces it.
+    }
+  });
+  source.onerror = () => handlers.onStateChange?.("reconnecting");
+  return () => source.close();
 }

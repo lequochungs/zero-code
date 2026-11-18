@@ -131,6 +131,36 @@ function getNodeVisualMeta(type: string): NodeVisualMeta {
   }
 }
 
+/**
+ * A soft ring behind a node while a run is on it: amber pulse for the step
+ * executing now, violet for a gate, a steady tint once the node settled. It is
+ * absolutely positioned and non-interactive, so it never blocks a drag.
+ */
+function RunStatusHalo({
+  status,
+}: {
+  status?: "pending" | "running" | "succeeded" | "failed" | "waiting";
+}) {
+  if (!status) return null;
+  const tone =
+    status === "running"
+      ? "bg-amber-400/12 shadow-[0_0_28px_6px_rgba(251,191,36,0.22)] animate-pulse"
+      : status === "waiting"
+        ? "bg-violet-400/12 shadow-[0_0_28px_6px_rgba(167,139,250,0.22)]"
+        : status === "failed"
+          ? "bg-rose-500/10 shadow-[0_0_24px_4px_rgba(244,63,94,0.18)]"
+          : status === "succeeded"
+            ? "bg-emerald-500/[0.07]"
+            : null;
+  if (!tone) return null;
+  return (
+    <span
+      aria-hidden
+      className={`pointer-events-none absolute -inset-2 rounded-3xl ${tone}`}
+    />
+  );
+}
+
 export function StandardNode(props: NodeProps) {
   const { deleteElements } = useReactFlow();
 
@@ -142,6 +172,8 @@ export function StandardNode(props: NodeProps) {
     _status?: "pending" | "running" | "succeeded" | "failed" | "waiting";
     _error?: string;
     _compact?: boolean;
+    /** Times the current run landed on this node (loops / retries). */
+    _visits?: number;
   };
 
   const meta = getNodeVisualMeta(node.type);
@@ -253,6 +285,7 @@ export function StandardNode(props: NodeProps) {
             : `border-neutral-800 ${meta.borderColor} hover:scale-102`
         } ${statusRing}`}
       >
+        <RunStatusHalo status={node._status} />
         {hasInput && !isCondition && (
           <Handle
             type="target"
@@ -301,6 +334,14 @@ export function StandardNode(props: NodeProps) {
             <h4 className="truncate text-xs font-bold text-white max-w-[85px]">
               {node.name || node.id}
             </h4>
+            {node._visits && node._visits > 1 ? (
+              <span
+                className="shrink-0 rounded-full bg-neutral-800 px-1 font-mono text-[8px] text-neutral-400"
+                title={`Visited ${node._visits} times in this run`}
+              >
+                ×{node._visits}
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={handleDeleteSelf}
@@ -352,6 +393,8 @@ export function StandardNode(props: NodeProps) {
           : `border-neutral-800 ${meta.borderColor}`
       } ${statusRing}`}
     >
+      <RunStatusHalo status={node._status} />
+
       {/* Target Handle (Left) */}
       {hasInput && !isCondition && (
         <Handle
@@ -430,6 +473,14 @@ export function StandardNode(props: NodeProps) {
             <h4 className="truncate text-xs font-bold text-white">
               {node.name || node.id}
             </h4>
+            {node._visits && node._visits > 1 ? (
+              <span
+                className="shrink-0 rounded-full bg-neutral-800 px-1.5 py-0.5 font-mono text-[9px] text-neutral-400"
+                title={`Visited ${node._visits} times in this run`}
+              >
+                ×{node._visits}
+              </span>
+            ) : null}
             <button
               type="button"
               onClick={handleDeleteSelf}

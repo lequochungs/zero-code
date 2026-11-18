@@ -609,6 +609,173 @@ impl WorkflowStore {
         }
     }
 
+    /// Monitor view: recent runs, optionally pinned to one workflow or status.
+    pub fn list_runs_scoped(
+        &self,
+        workflow_id: Option<&str>,
+        status: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Vec<RunRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, workflow_id, workflow_version, status, item_key, triggered_by, trigger_payload, error, started_at, finished_at
+                 FROM runs
+                 WHERE (?1 IS NULL OR workflow_id = ?1)
+                   AND (?2 IS NULL OR status = ?2)
+                 ORDER BY started_at DESC LIMIT ?3 OFFSET ?4",
+            )
+            .unwrap();
+        stmt.query_map(params![workflow_id, status, limit, offset], |r| {
+            let raw_payload: String = r.get(6)?;
+            let trigger_payload =
+                serde_json::from_str(&raw_payload).unwrap_or_else(|_| serde_json::json!({}));
+            Ok(RunRecord {
+                id: r.get(0)?,
+                workflow_id: r.get(1)?,
+                workflow_version: r.get(2)?,
+                status: r.get(3)?,
+                item_key: r.get(4)?,
+                triggered_by: r.get(5)?,
+                trigger_payload,
+                error: r.get(7)?,
+                started_at: r.get(8)?,
+                finished_at: r.get(9)?,
+            })
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    /// Steps for several runs at once, ordered by run then step index.
+    pub fn get_run_steps_for_runs(&self, run_ids: &[String]) -> Vec<StepRecord> {
+        if run_ids.is_empty() {
+            return Vec::new();
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = std::iter::repeat("?")
+            .take(run_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, run_id, node_id, step_index, status, input, output, error, agent_conversation_id, started_at, finished_at
+             FROM run_steps WHERE run_id IN ({placeholders})
+             ORDER BY run_id ASC, step_index ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows = stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |r| {
+            let in_raw: Option<String> = r.get(5)?;
+            let out_raw: Option<String> = r.get(6)?;
+            Ok(StepRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                node_id: r.get(2)?,
+                step_index: r.get(3)?,
+                status: r.get(4)?,
+                input: in_raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(serde_json::Value::Null),
+                output: out_raw
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or(serde_json::Value::Null),
+                error: r.get(7)?,
+                agent_conversation_id: r.get(8)?,
+                started_at: r.get(9)?,
+                finished_at: r.get(10)?,
+            })
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// `(run_id, node_id, step_index, status)` for the given runs, in step order.
+    /// The monitor needs the traversal itself, not just the last row, so it can
+    /// draw a live progress bar and the mini status strip per run.
+    pub fn run_step_points(&self, run_ids: &[String]) -> Vec<(String, String, i64, String)> {
+        if run_ids.is_empty() {
+            return Vec::new();
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = std::iter::repeat("?")
+            .take(run_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT run_id, node_id, step_index, status FROM run_steps
+             WHERE run_id IN ({placeholders}) ORDER BY run_id ASC, step_index ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let rows = stmt.query_map(rusqlite::params_from_iter(run_ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        });
+        match rows {
+            Ok(rows) => rows.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Every gate that ever belonged to a run, newest first.
+    pub fn gates_for_run(&self, run_id: &str) -> Vec<GateRecord> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, run_id, node_id, status, prompt, channel, respond_by, resolved_at, resolved_by, comment
+                 FROM gates WHERE run_id = ?1 ORDER BY rowid ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![run_id], |r| {
+            Ok(GateRecord {
+                id: r.get(0)?,
+                run_id: r.get(1)?,
+                node_id: r.get(2)?,
+                status: r.get(3)?,
+                prompt: r.get(4)?,
+                channel: r.get(5)?,
+                respond_by: r.get(6)?,
+                resolved_at: r.get(7)?,
+                resolved_by: r.get(8)?,
+                comment: r.get(9)?,
+            })
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
+    /// `status -> count`, scoped to one workflow and/or a start-time window.
+    /// The monitor chips must agree with the filtered table, so the same
+    /// scoping that lists the runs also counts them.
+    pub fn run_status_counts(
+        &self,
+        workflow_id: Option<&str>,
+        since_ms: Option<i64>,
+    ) -> Vec<(String, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT status, COUNT(*) FROM runs
+                 WHERE (?1 IS NULL OR workflow_id = ?1)
+                   AND (?2 IS NULL OR started_at >= ?2)
+                 GROUP BY status",
+            )
+            .unwrap();
+        stmt.query_map(params![workflow_id, since_ms], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })
+        .unwrap()
+        .flatten()
+        .collect()
+    }
+
     pub fn record_step(
         &self,
         run_id: &str,

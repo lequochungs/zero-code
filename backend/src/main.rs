@@ -284,6 +284,11 @@ async fn main() {
         .route("/api/runs", get(executor::list_runs))
         .route("/api/runs/{id}", get(executor::get_run))
         .route("/api/runs/{id}/cancel", post(executor::cancel_run))
+        // Workflow monitor: one snapshot for the live table, one SSE twin, and
+        // a per-run detail with steps, gates and the executed definition.
+        .route("/api/monitor", get(executor::monitor))
+        .route("/api/monitor/stream", get(executor::monitor_stream))
+        .route("/api/monitor/runs/{id}", get(executor::run_monitor_detail))
         .route("/api/gates", get(executor::list_gates))
         .route("/api/gates/{id}/resolve", post(executor::resolve_gate))
         // WebSockets

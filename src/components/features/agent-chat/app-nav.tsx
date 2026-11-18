@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import { NavLink } from "react-router";
 import {
+  Activity,
   FolderOpen,
   Settings2,
   MessageSquare,
@@ -22,6 +23,7 @@ export interface AppNavItem {
 export const NAV_ITEMS: AppNavItem[] = [
   { to: "/chat", label: "Chat", icon: MessageSquare },
   { to: "/workflows", label: "Workflows", icon: Workflow },
+  { to: "/monitor", label: "Monitor", icon: Activity },
   { to: "/settings/providers", label: "Providers", icon: Settings2 },
 ];
 

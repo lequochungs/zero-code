@@ -300,6 +300,33 @@ is a separate integration; the trigger label alone does not subscribe to GitHub.
 The Rust backend implements Code, Loop, Parallel, and Subflow execution. It fails
 unsupported connector actions instead of returning a fake success.
 
+### Run Monitor
+
+`/monitor` is the operational view of the engine: one live table of runs plus a
+per-run debug pane. It exists because a run is a sequence of nodes, and "did it
+fail" is rarely enough — the monitor answers *which* node, with *what* input, for
+*how long*.
+
+- **Live feed**: `GET /api/monitor/stream` pushes a full snapshot every second
+  (`ZC_MONITOR_TICK_MS`, default 1000). The page falls back to polling
+  `GET /api/monitor` if the stream cannot be opened, so a proxy that buffers SSE
+  degrades rather than breaks.
+- **Table**: status, workflow + version, run id, item key, live duration, a step
+  strip showing the traversal (green done, pulsing amber running, rose failed),
+  and one-line progress such as `Running Long step · 2.0s` or
+  `Waiting for approval at Duyệt deploy`.
+- **Detail pane**: metrics, pending approval cards with working Approve/Reject,
+  trigger payload, and a step timeline where every step opens its `input`
+  context and `output` JSON. Runs are fetched at the definition they executed
+  (`workflow_version`), so renaming or editing a node later does not rewrite
+  history.
+- **On the canvas**: a Run rail beside the graph highlights the node execution is
+  sitting on (amber halo while running, violet on a gate, rose on failure, `×N`
+  when a loop revisits a node) and centres the canvas on a clicked step.
+
+Each snapshot costs three queries regardless of row count (runs, all step points
+in one `IN (...)`, status counts), so a 100-run table is still one round-trip.
+
 ### Built-in Connectors
 
 - **HTTP** (`http`): `request` (URL, HTTP method, headers, request body).
@@ -642,6 +669,9 @@ npm run auth -- <username> <password>
 | `GET`    | `/api/runs`                         | List recent workflow runs with status and timings       |
 | `GET`    | `/api/runs/:id`                     | Fetch detailed step execution results for a run         |
 | `POST`   | `/api/runs/:id/cancel`              | Cancel an active workflow run                           |
+| `GET`    | `/api/monitor`                      | Run-monitor snapshot: runs, step points, KPI totals     |
+| `GET`    | `/api/monitor/stream`               | Same snapshot pushed as SSE (`snapshot` event per tick) |
+| `GET`    | `/api/monitor/runs/:id`             | Run detail: steps, gates, edges, executed definition    |
 | `GET`    | `/api/gates`                        | List pending human-in-the-loop approval gates           |
 | `POST`   | `/api/gates/:id/resolve`            | Resolve a pending gate (`approved: true/false`)         |
 | `GET`    | `/api/workspaces`                   | List registered chat workspaces                         |

@@ -1745,6 +1745,299 @@ pub async fn trigger_workflow_run(
     }
 }
 
+// --- Run monitor -----------------------------------------------------------
+// The monitor polls one snapshot endpoint (and a live SSE twin) instead of
+// fanning out to /api/runs + /api/runs/:id per row, so a 50-run table costs one
+// query round-trip per refresh and the canvas overlay reuses the same payload.
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MonitorQuery {
+    workflow_id: Option<String>,
+    status: Option<String>,
+    limit: Option<i64>,
+}
+
+fn opt_filter(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "all")
+}
+
+fn step_duration(step: &crate::store::StepRecord, now: i64) -> Option<i64> {
+    step.finished_at
+        .map(|finished| (finished - step.started_at).max(0))
+        .or_else(|| (step.status == "running").then(|| (now - step.started_at).max(0)))
+}
+
+/// Everything the monitor table and the canvas overlay need for one run.
+fn build_run_summary(
+    state: &Arc<AppState>,
+    run: &RunRecord,
+    steps: &[crate::store::StepRecord],
+    now: i64,
+) -> serde_json::Value {
+    let last = steps.last();
+    let active = steps.iter().rev().find(|step| step.status == "running");
+    let waiting = steps.iter().rev().find(|step| step.status == "waiting");
+    let failed = steps.iter().find(|step| step.status == "failed");
+    let executed: Vec<&crate::store::StepRecord> = steps
+        .iter()
+        .filter(|step| step.status != "pending" && step.status != "skipped")
+        .collect();
+    let visited_nodes: Vec<String> = {
+        let mut seen: Vec<String> = Vec::new();
+        for step in &executed {
+            if !seen.contains(&step.node_id) {
+                seen.push(step.node_id.clone());
+            }
+        }
+        seen
+    };
+
+    // The definition the run actually executed (not the current draft), so node
+    // names and types match the steps even after the workflow was edited.
+    let definition = state
+        .store
+        .get_workflow_at_version(&run.workflow_id, run.workflow_version);
+    let nodes: Vec<serde_json::Value> = definition
+        .as_ref()
+        .and_then(|value| value.get("workflow"))
+        .and_then(|value| value.get("nodes"))
+        .and_then(|value| value.as_array())
+        .map(|nodes| {
+            nodes
+                .iter()
+                .map(|node| {
+                    serde_json::json!({
+                        "id": node.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                        "type": node.get("type").cloned().unwrap_or(serde_json::Value::Null),
+                        "name": node.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                        "ui": node.get("ui").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let workflow_name = state
+        .store
+        .get_workflow(&run.workflow_id)
+        .and_then(|record| {
+            record
+                .get("workflow")
+                .and_then(|wf| wf.get("name"))
+                .and_then(|name| name.as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| run.workflow_id.clone());
+
+    serde_json::json!({
+        "id": run.id,
+        "workflow_id": run.workflow_id,
+        "workflow_name": workflow_name,
+        "workflow_version": run.workflow_version,
+        "status": run.status,
+        "item_key": run.item_key,
+        "triggered_by": run.triggered_by,
+        "error": run.error,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+        "duration_ms": run.finished_at.map(|finished| (finished - run.started_at).max(0)),
+        "live_ms": (run.finished_at.is_none()).then(|| (now - run.started_at).max(0)),
+        "step_count": steps.len(),
+        "node_count": if nodes.is_empty() { visited_nodes.len() } else { nodes.len() },
+        "visited_nodes": visited_nodes,
+        "nodes": nodes,
+        "steps": executed.iter().map(|step| serde_json::json!({
+            "id": step.id,
+            "node_id": step.node_id,
+            "step_index": step.step_index,
+            "status": step.status,
+            "error": step.error,
+            "started_at": step.started_at,
+            "finished_at": step.finished_at,
+            "duration_ms": step_duration(step, now),
+        })).collect::<Vec<_>>(),
+        "active_step": active.map(|step| serde_json::json!({
+            "node_id": step.node_id,
+            "step_index": step.step_index,
+            "started_at": step.started_at,
+            "elapsed_ms": (now - step.started_at).max(0),
+        })),
+        "waiting_step": waiting.map(|step| serde_json::json!({
+            "node_id": step.node_id,
+            "step_index": step.step_index,
+            "started_at": step.started_at,
+        })),
+        "failed_step": failed.map(|step| serde_json::json!({
+            "node_id": step.node_id,
+            "step_index": step.step_index,
+            "error": step.error,
+            "started_at": step.started_at,
+        })),
+        "last_step": last.map(|step| serde_json::json!({
+            "node_id": step.node_id,
+            "status": step.status,
+            "step_index": step.step_index,
+        })),
+    })
+}
+
+fn monitor_snapshot(state: &Arc<AppState>, query: &MonitorQuery) -> serde_json::Value {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    let limit = query.limit.unwrap_or(50).clamp(1, 200);
+    let status = opt_filter(&query.status);
+    let scope = opt_filter(&query.workflow_id);
+    let runs = state.store.list_runs_scoped(scope, status, limit, 0);
+    let run_ids: Vec<String> = runs.iter().map(|run| run.id.clone()).collect();
+    let mut by_run: HashMap<String, Vec<crate::store::StepRecord>> = HashMap::new();
+    for step in state.store.get_run_steps_for_runs(&run_ids) {
+        by_run.entry(step.run_id.clone()).or_default().push(step);
+    }
+
+    let summaries: Vec<serde_json::Value> = runs
+        .iter()
+        .map(|run| {
+            let steps = by_run.get(&run.id).cloned().unwrap_or_default();
+            build_run_summary(state, run, &steps, now)
+        })
+        .collect();
+
+    let totals = state.store.run_status_counts(scope, None);
+    let day_start = now - (now % 86_400_000);
+    let today = state.store.run_status_counts(scope, Some(day_start));
+    let to_map = |pairs: Vec<(String, i64)>| {
+        let mut map = serde_json::Map::new();
+        let mut all = 0;
+        for (key, count) in pairs {
+            all += count;
+            map.insert(key, serde_json::json!(count));
+        }
+        map.insert("all".to_string(), serde_json::json!(all));
+        serde_json::Value::Object(map)
+    };
+
+    let workflows = state
+        .store
+        .list_workflows()
+        .into_iter()
+        .map(|workflow| {
+            serde_json::json!({
+                "id": workflow.id,
+                "name": workflow.name,
+                "enabled": workflow.enabled,
+                "version": workflow.latest_version,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let gates = state
+        .store
+        .list_pending_gates()
+        .into_iter()
+        .map(|gate| {
+            serde_json::json!({
+                "id": gate.id,
+                "run_id": gate.run_id,
+                "node_id": gate.node_id,
+                "prompt": gate.prompt,
+                "channel": gate.channel,
+                "status": gate.status,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    serde_json::json!({
+        "generated_at": now,
+        "runs": summaries,
+        "totals": to_map(totals),
+        "today": to_map(today),
+        "workflows": workflows,
+        "gates": gates,
+    })
+}
+
+pub async fn monitor(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MonitorQuery>,
+) -> Response {
+    Json(monitor_snapshot(&state, &query)).into_response()
+}
+
+/// Live twin of `/api/monitor`: the same snapshot pushed every tick, so the
+/// monitor does not need a polling loop and reacts while a step is running.
+pub async fn monitor_stream(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<MonitorQuery>,
+) -> axum::response::sse::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>
+{
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::stream;
+
+    let interval = env::var("ZC_MONITOR_TICK_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(1_000)
+        .clamp(250, 10_000);
+    let stream = stream::unfold((state, query, interval), |(state, query, interval)| async move {
+        let snapshot = monitor_snapshot(&state, &query);
+        let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
+        let event = Event::default().event("snapshot").data(payload);
+        tokio::time::sleep(Duration::from_millis(interval)).await;
+        Some((
+            Ok::<_, std::convert::Infallible>(event),
+            (state, query, interval),
+        ))
+    });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+pub async fn run_monitor_detail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Response {
+    let Some(run) = state.store.get_run(&run_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Run \"{run_id}\" not found") })),
+        )
+            .into_response();
+    };
+    let steps = state.store.get_run_steps(&run_id);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as i64)
+        .unwrap_or(0);
+    let summary = build_run_summary(&state, &run, &steps, now);
+    let gates = state.store.gates_for_run(&run_id);
+    let definition = state
+        .store
+        .get_workflow_at_version(&run.workflow_id, run.workflow_version);
+    let edges = definition
+        .as_ref()
+        .and_then(|value| value.get("workflow"))
+        .and_then(|value| value.get("edges"))
+        .cloned()
+        .unwrap_or(serde_json::Value::Array(Vec::new()));
+
+    Json(serde_json::json!({
+        "run": run,
+        "summary": summary,
+        "steps": steps,
+        "gates": gates,
+        "edges": edges,
+        "workflow": definition
+            .as_ref()
+            .and_then(|value| value.get("workflow"))
+            .cloned()
+            .unwrap_or(serde_json::Value::Null),
+        "now": now,
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct ListRunsQuery {
     workflow_id: Option<String>,

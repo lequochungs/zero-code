@@ -1,9 +1,10 @@
-import React, { useEffect, useState, useCallback } from "react";
-import { useParams, Link } from "react-router";
+import React, { useEffect, useMemo, useState, useCallback } from "react";
+import { useParams, Link, useNavigate } from "react-router";
 import {
   ArrowLeft,
   Bot,
   Monitor,
+  Activity,
   Save,
   Code,
   History,
@@ -26,6 +27,9 @@ import {
   AgentConsoleDrawer,
   type AgentConsoleView,
 } from "../components/features/workflow/agent/AgentConsoleDrawer";
+import { WorkflowMonitorPanel } from "../components/features/workflow/monitor/WorkflowMonitorPanel";
+import { useMonitorFeed } from "../components/features/workflow/monitor/use-monitor-feed";
+import type { MonitorRunSummary } from "../workflow/client/api";
 
 /** Open the console on the provider the selected agent node is configured with. */
 function initialAgentProvider(node: WorkflowNode | null): AgentProviderId {
@@ -38,6 +42,7 @@ import { useWorkspacesStore } from "../stores/workspaces-store";
 
 export default function WorkflowEditorPage() {
   const { workflowId } = useParams<{ workflowId: string }>();
+  const navigate = useNavigate();
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [currentToml, setCurrentToml] = useState<string>("");
   const [selectedNode, setSelectedNode] = useState<WorkflowNode | null>(null);
@@ -53,11 +58,48 @@ export default function WorkflowEditorPage() {
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
   const [showDryRunModal, setShowDryRunModal] = useState(false);
   const [showAgentConsole, setShowAgentConsole] = useState(false);
+  const [showMonitorRail, setShowMonitorRail] = useState(true);
+  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [consoleView, setConsoleView] = useState<AgentConsoleView>("console");
 
   // The canvas console runs the agent inside the active workspace.
   const activeWorkspaceId = useWorkspacesStore((state) => state.activeId);
   const loadWorkspaces = useWorkspacesStore((state) => state.load);
+
+  // Live run feed for this workflow: the rail lists the steps and the canvas
+  // rings the node execution is sitting on. Both read one snapshot.
+  const monitorFeed = useMonitorFeed({
+    workflowId: workflow?.id,
+    limit: 20,
+  });
+  const watchingRun: MonitorRunSummary | null = useMemo(() => {
+    const runs = monitorFeed.snapshot?.runs ?? [];
+    return (
+      runs.find(
+        (run) => run.status === "running" || run.status === "waiting",
+      ) ??
+      runs[0] ??
+      null
+    );
+  }, [monitorFeed.snapshot]);
+
+  const nodeOverlay = useMemo(() => {
+    const overlay: Record<
+      string,
+      {
+        status: "pending" | "running" | "succeeded" | "failed" | "waiting";
+        visits: number;
+      }
+    > = {};
+    for (const step of watchingRun?.steps ?? []) {
+      const previous = overlay[step.node_id];
+      overlay[step.node_id] = {
+        status: step.status === "skipped" ? "pending" : step.status,
+        visits: (previous?.visits ?? 0) + 1,
+      };
+    }
+    return overlay;
+  }, [watchingRun]);
 
   useEffect(() => {
     void loadWorkspaces();
@@ -276,6 +318,24 @@ export default function WorkflowEditorPage() {
 
           <button
             type="button"
+            onClick={() => setShowMonitorRail((value) => !value)}
+            aria-pressed={showMonitorRail}
+            title="Show the live run monitor beside the canvas"
+            className={`flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs font-medium sm:px-3 ${
+              showMonitorRail
+                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                : "border-neutral-700 bg-neutral-800 text-neutral-300 hover:bg-neutral-700"
+            }`}
+          >
+            <Activity className="h-3.5 w-3.5" />
+            <span className="hidden 2xl:inline">Monitor</span>
+            {watchingRun?.status === "running" ? (
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+            ) : null}
+          </button>
+
+          <button
+            type="button"
             disabled={isDirty || saving || issues.length > 0}
             title={
               issues.length
@@ -357,8 +417,21 @@ export default function WorkflowEditorPage() {
             onChangeWorkflow={handleUpdateWorkflow}
             onSelectNode={setSelectedNode}
             selectedNodeId={selectedNode?.id}
+            overlay={showMonitorRail ? nodeOverlay : undefined}
+            focusNodeId={focusNodeId}
           />
         </div>
+
+        {showMonitorRail ? (
+          <div className="hidden w-[290px] shrink-0 md:block xl:w-[320px]">
+            <WorkflowMonitorPanel
+              feed={monitorFeed}
+              onFocusNode={(nodeId) => setFocusNodeId(nodeId)}
+              onOpenRun={(runId) => navigate(`/monitor/${runId}`)}
+              onCollapse={() => setShowMonitorRail(false)}
+            />
+          </div>
+        ) : null}
 
         {/* Right Properties Panel */}
         <WorkflowPropertiesPanel

@@ -33,11 +33,21 @@ import {
   Scan,
 } from "lucide-react";
 
+export interface NodeRunOverlay {
+  status: "pending" | "running" | "succeeded" | "failed" | "waiting";
+  /** How many times execution landed on this node (loops/retries). */
+  visits: number;
+}
+
 interface WorkflowCanvasProps {
   workflow: Workflow;
   onChangeWorkflow: (updated: Workflow) => void;
   onSelectNode: (node: WorkflowNode | null) => void;
   selectedNodeId?: string;
+  /** Per-node execution status of the run being watched. */
+  overlay?: Record<string, NodeRunOverlay>;
+  /** Node to centre the canvas on (used by the run monitor rail). */
+  focusNodeId?: string | null;
 }
 
 const COMPACT_STEP_SPACING = 220;
@@ -62,6 +72,8 @@ function WorkflowCanvasInner({
   onChangeWorkflow,
   onSelectNode,
   selectedNodeId,
+  overlay,
+  focusNodeId,
 }: WorkflowCanvasProps) {
   const { fitView, screenToFlowPosition } = useReactFlow();
   const [isCompact, setIsCompact] = useState(true);
@@ -83,11 +95,13 @@ function WorkflowCanvasInner({
         data: {
           ...(node as unknown as Record<string, unknown>),
           _compact: isCompact,
+          _status: overlay?.[node.id]?.status,
+          _visits: overlay?.[node.id]?.visits,
         },
         selected: node.id === selectedNodeId,
       };
     });
-  }, [workflow.nodes, selectedNodeId, isCompact]);
+  }, [workflow.nodes, selectedNodeId, isCompact, overlay]);
 
   // Convert workflow edges to styled smoothstep edges
   const initialEdges: Edge[] = useMemo(() => {
@@ -556,6 +570,19 @@ function WorkflowCanvasInner({
     },
     [screenToFlowPosition, workflow, onChangeWorkflow, onSelectNode],
   );
+
+  // Follow the monitor rail: centre the canvas on the step being inspected.
+  React.useEffect(() => {
+    if (!focusNodeId) return;
+    if (!workflow.nodes.some((node) => node.id === focusNodeId)) return;
+    void fitView({
+      nodes: [{ id: focusNodeId }],
+      duration: 350,
+      maxZoom: 1.1,
+      minZoom: 0.5,
+      padding: 0.8,
+    });
+  }, [focusNodeId, workflow.nodes, fitView]);
 
   const handleFitView = () => {
     fitView({ padding: 0.2, duration: 400, minZoom: 0.1 });
