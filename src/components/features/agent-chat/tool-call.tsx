@@ -204,7 +204,7 @@ export function ToolCallRow({ entry }: { entry: ToolEntry }) {
                           - {line}
                         </div>
                       ))}
-                    {diff.newText
+                    {(diff.newText ?? "")
                       .split("\n")
                       .filter(Boolean)
                       .map((line, index) => (

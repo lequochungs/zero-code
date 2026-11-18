@@ -943,7 +943,24 @@ export const useChatStore = create<ChatStore>((set, get) => {
           return fallback;
         }
       };
-      const entries = rows?.length ? entriesFromStore(rows) : current.entries;
+      // If we have live entries in memory:
+      // - while running, NEVER overwrite live in-flight turn entries.
+      // - when idle, only replace if SQLite has more rows than memory.
+      // If memory has 0 entries (e.g. initial load / reconnect of unloaded session):
+      // - populate from SQLite if rows exist.
+      const hasLocalEntries = current.entries.length > 0;
+      let entries: ChatEntry[];
+      if (hasLocalEntries) {
+        if (current.running) {
+          entries = current.entries;
+        } else if (rows && rows.length > current.entries.length) {
+          entries = entriesFromStore(rows);
+        } else {
+          entries = current.entries;
+        }
+      } else {
+        entries = rows?.length ? entriesFromStore(rows) : current.entries;
+      }
       const running = conv ? conv.status === "running" : current.running;
       return {
         ...current,

@@ -23,7 +23,7 @@ import { useShellStore } from "#/stores/shell-store";
 import type { AgentProviderId } from "#/workflow/core/agent-protocol";
 import { cn } from "#/utils/utils";
 import { ChatComposer } from "./chat-composer";
-import { ChatTurnView, groupTurns } from "./chat-turn";
+import { ChatTurnView, TurnErrorBoundary, groupTurns } from "./chat-turn";
 import { PermissionCard } from "./permission-card";
 import { SessionSettings } from "./session-settings";
 
@@ -427,14 +427,15 @@ export function AgentChatPanel({
             ) : null}
 
             {turns.map((turn) => (
-              <ChatTurnView
-                key={turn.id}
-                turn={turn}
-                streaming={turn.id === streamingTurnId}
-                providerLabel={providerLabel(provider)}
-                activity={session?.activity}
-                workspaceId={workspace.id}
-              />
+              <TurnErrorBoundary key={turn.id}>
+                <ChatTurnView
+                  turn={turn}
+                  streaming={turn.id === streamingTurnId}
+                  providerLabel={providerLabel(provider)}
+                  activity={session?.activity}
+                  workspaceId={workspace.id}
+                />
+              </TurnErrorBoundary>
             ))}
 
             {permissions.map((request) => (

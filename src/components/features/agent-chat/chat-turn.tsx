@@ -1,8 +1,15 @@
-import { useMemo, useState } from "react";
+import {
+  Component,
+  type ErrorInfo,
+  type ReactNode,
+  useMemo,
+  useState,
+} from "react";
 import {
   Bot,
   CheckCircle2,
   ChevronDown,
+  Cpu,
   Loader2,
   PencilLine,
   Sparkles,
@@ -22,11 +29,13 @@ export interface ChatTurn {
   items: ChatEntry[];
 }
 
-type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
+export type ToolEntry = Extract<ChatEntry, { kind: "tool" }>;
+export type ThoughtEntry = Extract<ChatEntry, { kind: "thought" }>;
+export type IntermediateEntry = ToolEntry | ThoughtEntry;
 
-type ItemGroup =
+export type ItemGroup =
   | { kind: "single"; entry: ChatEntry }
-  | { kind: "tools"; id: string; entries: ToolEntry[] };
+  | { kind: "activity"; id: string; entries: IntermediateEntry[] };
 
 /**
  * Split the flat transcript into turns: one prompt plus the work it caused.
@@ -55,17 +64,25 @@ export function groupTurns(entries: ChatEntry[]): ChatTurn[] {
   return turns;
 }
 
-/** Consecutive tool calls read as one block, not as separate messages. */
+function isIntermediate(entry: ChatEntry): entry is IntermediateEntry {
+  return entry.kind === "tool" || entry.kind === "thought";
+}
+
+/** Consecutive intermediate steps (tools + thoughts) group into one activity block. */
 function groupItems(items: ChatEntry[]): ItemGroup[] {
   const groups: ItemGroup[] = [];
   for (const entry of items) {
     const previous = groups[groups.length - 1];
-    if (entry.kind === "tool" && previous?.kind === "tools") {
+    if (isIntermediate(entry) && previous?.kind === "activity") {
       previous.entries.push(entry);
       continue;
     }
-    if (entry.kind === "tool") {
-      groups.push({ kind: "tools", id: `tools-${entry.id}`, entries: [entry] });
+    if (isIntermediate(entry)) {
+      groups.push({
+        kind: "activity",
+        id: `activity-${entry.id}`,
+        entries: [entry],
+      });
       continue;
     }
     groups.push({ kind: "single", entry });
@@ -88,6 +105,7 @@ export type AgentTurnPhase =
   | "starting"
   | "thinking"
   | "tool_calling"
+  | "processing"
   | "responding"
   | "idle_done"
   | "error";
@@ -155,8 +173,8 @@ export function getTurnPhase(
 
   if (lastItem?.kind === "tool") {
     return {
-      phase: "tool_calling",
-      label: "Processing result…",
+      phase: "processing",
+      label: "Processing next step…",
     };
   }
 
@@ -222,6 +240,11 @@ export function ChatTurnView({
                   />
                   <span className="truncate font-mono">{turnPhase.label}</span>
                 </span>
+              ) : turnPhase.phase === "processing" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-200 shadow-sm animate-pulse">
+                  <Cpu className="h-3 w-3 shrink-0 text-sky-400" aria-hidden />
+                  <span>Processing next step…</span>
+                </span>
               ) : turnPhase.phase === "responding" ? (
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-200 shadow-sm">
                   <PencilLine
@@ -248,7 +271,7 @@ export function ChatTurnView({
               )}
             </div>
 
-            {groups.map((group) =>
+            {groups.map((group, groupIdx) =>
               group.kind === "single" ? (
                 <ChatMessage
                   key={group.entry.id}
@@ -257,7 +280,13 @@ export function ChatTurnView({
                   workspaceId={workspaceId}
                 />
               ) : (
-                <ToolGroup key={group.id} entries={group.entries} />
+                <ActivityGroup
+                  key={group.id}
+                  entries={group.entries}
+                  streaming={streaming}
+                  isLastGroup={groupIdx === groups.length - 1}
+                  workspaceId={workspaceId}
+                />
               ),
             )}
           </div>
@@ -275,31 +304,87 @@ function formatTotal(ms: number): string {
   ).padStart(2, "0")}s`;
 }
 
+function ThoughtRow({ entry }: { entry: ThoughtEntry }) {
+  const [open, setOpen] = useState(false);
+  const preview =
+    entry.text.trim().split("\n")[0]?.slice(0, 90) || "Thought process";
+
+  return (
+    <li className="px-3 py-1.5 transition-colors hover:bg-neutral-900/40">
+      <button
+        type="button"
+        onClick={() => setOpen((prev) => !prev)}
+        className="flex w-full cursor-pointer items-center gap-2 text-left text-[11px] text-neutral-400 hover:text-neutral-200"
+        aria-expanded={open}
+      >
+        <Sparkles className="h-3 w-3 shrink-0 text-purple-400" aria-hidden />
+        <span className="font-mono text-[10px] text-purple-300/80">
+          thought
+        </span>
+        <span className="truncate text-neutral-300">{preview}</span>
+        <ChevronDown
+          className={cn(
+            "ml-auto h-3 w-3 shrink-0 transition-transform duration-200",
+            open && "rotate-180",
+          )}
+          aria-hidden
+        />
+      </button>
+      {open ? (
+        <div className="mt-2 rounded-md border border-purple-500/20 bg-purple-950/20 p-2.5 text-xs italic leading-relaxed text-purple-200/90 whitespace-pre-wrap break-words">
+          {entry.text}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
+export interface ActivityGroupProps {
+  entries: IntermediateEntry[];
+  streaming?: boolean;
+  isLastGroup?: boolean;
+  workspaceId?: string;
+}
+
 /**
- * ToolGroup: Focuses strictly on the active running tool (spotlight view)
- * and collapses completed/past tools into a clean, minimal summary bar.
+ * ActivityGroup: Consolidates all intermediate execution steps (tools and thoughts).
+ * Only the single active step (active tool spotlight OR live reasoning card) is shown,
+ * while all past/completed steps collapse into a single compact summary bar.
  */
-export function ToolGroup({
+export function ActivityGroup({
   entries,
-}: {
-  entries: Extract<ChatEntry, { kind: "tool" }>[];
-}) {
+  streaming = false,
+  isLastGroup = false,
+  workspaceId,
+}: ActivityGroupProps) {
   const [showHistory, setShowHistory] = useState(false);
 
-  // Locate the single active tool that is currently executing
+  // Locate active running tool (if any)
   const activeTool = entries.find(
-    (entry) => entry.status === "pending" || entry.status === "in_progress",
+    (entry): entry is ToolEntry =>
+      entry.kind === "tool" &&
+      (entry.status === "pending" || entry.status === "in_progress"),
   );
 
-  // All past completed tools (excluding the active one)
-  const completedTools = activeTool
-    ? entries.filter((e) => e.id !== activeTool.id)
-    : entries;
+  // Locate active live reasoning thought (if any)
+  const lastEntry = entries[entries.length - 1];
+  const activeThought =
+    streaming && isLastGroup && !activeTool && lastEntry?.kind === "thought"
+      ? (lastEntry as ThoughtEntry)
+      : null;
 
-  const total = entries.reduce(
-    (sum, entry) =>
-      sum + Math.max(0, (entry.endedAt ?? Date.now()) - entry.startedAt),
-    0,
+  // All past completed steps (excluding the currently active one)
+  const completedEntries = entries.filter((e) => {
+    if (activeTool && e.id === activeTool.id) return false;
+    if (activeThought && e.id === activeThought.id) return false;
+    return true;
+  });
+
+  const completedTools = completedEntries.filter(
+    (e): e is ToolEntry => e.kind === "tool",
+  );
+  const completedThoughts = completedEntries.filter(
+    (e): e is ThoughtEntry => e.kind === "thought",
   );
 
   const completedDuration = completedTools.reduce(
@@ -308,13 +393,17 @@ export function ToolGroup({
     0,
   );
 
+  const failedTools = completedTools.filter(
+    (e) => e.status === "failed" || (e.exitCode != null && e.exitCode !== 0),
+  );
+
   // Any images from completed tools to preview inline
   const completedImages = completedTools.flatMap((t) => t.images ?? []);
 
   return (
     <div className="my-2 space-y-2">
-      {/* Completed Tools Minimal Summary Pill */}
-      {completedTools.length > 0 ? (
+      {/* Consolidated Minimal Summary Bar for all past completed steps */}
+      {completedEntries.length > 0 ? (
         <div className="overflow-hidden rounded-lg border border-neutral-800/70 bg-neutral-900/30">
           <button
             type="button"
@@ -322,18 +411,42 @@ export function ToolGroup({
             className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-[11px] text-neutral-400 transition-colors hover:bg-neutral-800/40 hover:text-neutral-200"
             aria-expanded={showHistory}
           >
-            <CheckCircle2
-              className="h-3.5 w-3.5 shrink-0 text-emerald-400"
-              aria-hidden
-            />
-            <span className="font-medium text-neutral-300">
-              {completedTools.length} step{completedTools.length > 1 ? "s" : ""}{" "}
-              completed
+            {failedTools.length > 0 ? (
+              <XCircle
+                className="h-3.5 w-3.5 shrink-0 text-rose-400"
+                aria-hidden
+              />
+            ) : (
+              <CheckCircle2
+                className="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                aria-hidden
+              />
+            )}
+            <span
+              className={cn(
+                "font-medium",
+                failedTools.length > 0 ? "text-rose-300" : "text-neutral-300",
+              )}
+            >
+              {completedEntries.length} step
+              {completedEntries.length > 1 ? "s" : ""} completed
             </span>
-            <span className="text-neutral-600">·</span>
-            <span className="font-mono text-[10px] text-neutral-500">
-              {formatTotal(completedDuration || total)}
-            </span>
+            {completedTools.length > 0 && completedThoughts.length > 0 ? (
+              <span className="text-[10px] text-neutral-500">
+                ({completedTools.length} tool
+                {completedTools.length > 1 ? "s" : ""},{" "}
+                {completedThoughts.length} thought
+                {completedThoughts.length > 1 ? "s" : ""})
+              </span>
+            ) : null}
+            {completedDuration > 0 ? (
+              <>
+                <span className="text-neutral-600">·</span>
+                <span className="font-mono text-[10px] text-neutral-500">
+                  {formatTotal(completedDuration)}
+                </span>
+              </>
+            ) : null}
             <span className="ml-auto flex items-center gap-1 text-[10px] text-neutral-500">
               {showHistory ? "Hide steps" : "View steps"}
               <ChevronDown
@@ -346,12 +459,16 @@ export function ToolGroup({
             </span>
           </button>
 
-          {/* Collapsible history of past tool rows */}
+          {/* Collapsible history of past steps */}
           {showHistory ? (
-            <ul className="divide-y divide-neutral-800/40 border-t border-neutral-800/60 bg-neutral-950/40">
-              {completedTools.map((entry) => (
-                <ToolCallRow key={entry.id} entry={entry} />
-              ))}
+            <ul className="max-h-80 divide-y divide-neutral-800/40 overflow-y-auto border-t border-neutral-800/60 bg-neutral-950/40">
+              {completedEntries.map((entry) =>
+                entry.kind === "tool" ? (
+                  <ToolCallRow key={entry.id} entry={entry} />
+                ) : (
+                  <ThoughtRow key={entry.id} entry={entry} />
+                ),
+              )}
             </ul>
           ) : null}
         </div>
@@ -360,8 +477,37 @@ export function ToolGroup({
       {/* Active Running Tool Spotlight */}
       {activeTool ? <ActiveToolSpotlight entry={activeTool} /> : null}
 
-      {/* If all tools finished and history is closed, but images were returned, show thumbnails */}
-      {!activeTool && !showHistory && completedImages.length > 0 ? (
+      {/* Active Live Reasoning Thought */}
+      {activeThought ? (
+        <ChatMessage
+          entry={activeThought}
+          streaming={true}
+          workspaceId={workspaceId}
+        />
+      ) : null}
+
+      {/* In-between steps indicator while turn is streaming but no tool/thought is active yet */}
+      {streaming &&
+      isLastGroup &&
+      !activeTool &&
+      !activeThought &&
+      completedEntries.length > 0 ? (
+        <div className="flex items-center gap-2 py-1 text-xs text-neutral-400">
+          <Loader2
+            className="h-3 w-3 animate-spin text-amber-400"
+            aria-hidden
+          />
+          <span className="text-[11px] text-neutral-400">
+            Processing next step…
+          </span>
+        </div>
+      ) : null}
+
+      {/* If all steps finished and history is closed, but images were returned, show thumbnails */}
+      {!activeTool &&
+      !activeThought &&
+      !showHistory &&
+      completedImages.length > 0 ? (
         <div className="flex flex-wrap gap-2 pt-1">
           {completedTools
             .filter((t) => t.images?.length)
@@ -373,3 +519,41 @@ export function ToolGroup({
     </div>
   );
 }
+
+/** Error boundary to prevent a malformed turn from crashing the entire chat view. */
+export class TurnErrorBoundary extends Component<
+  { children: ReactNode; fallbackPrompt?: string },
+  { hasError: boolean; error: Error | null }
+> {
+  state: { hasError: boolean; error: Error | null } = {
+    hasError: false,
+    error: null,
+  };
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error };
+  }
+
+  componentDidCatch(error: Error, errorInfo: ErrorInfo) {
+    console.error("Chat turn render error:", error, errorInfo);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="my-2 rounded-lg border border-rose-500/30 bg-rose-950/20 p-3 text-xs text-rose-200">
+          <p className="font-medium text-rose-300">
+            Unable to display this turn properly.
+          </p>
+          <p className="mt-1 font-mono text-[10px] text-rose-400/80">
+            {this.state.error?.message ?? "An error occurred during render."}
+          </p>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+// Backward-compatible alias
+export const ToolGroup = ActivityGroup;
