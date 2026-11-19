@@ -11,7 +11,11 @@ import {
   Play,
   AlertCircle,
   Check,
+  Copy,
+  Sparkles,
 } from "lucide-react";
+import { toast } from "react-hot-toast";
+import { WorkflowAIAssistantDrawer } from "../components/features/workflow/agent/WorkflowAIAssistantDrawer";
 import { fetchWorkflow, saveWorkflow } from "../workflow/client/api";
 import type { Workflow, WorkflowNode } from "../workflow/core/types";
 import type { AgentProviderId } from "../workflow/core/agent-protocol";
@@ -60,6 +64,41 @@ export default function WorkflowEditorPage() {
   const [showAgentConsole, setShowAgentConsole] = useState(false);
   const [showMonitorRail, setShowMonitorRail] = useState(true);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [showAIAssistant, setShowAIAssistant] = useState(false);
+  const [duplicating, setDuplicating] = useState(false);
+
+  const handleDuplicate = async () => {
+    if (!workflow || duplicating) return;
+    setDuplicating(true);
+    const toastId = toast.loading("Duplicating workflow...");
+    try {
+      const newId = `${workflow.id}-copy-${Date.now().toString(36).slice(-4)}`;
+      const newName = `${workflow.name} (Copy)`;
+      const copyWf: Workflow = {
+        ...workflow,
+        id: newId,
+        name: newName,
+      };
+      const newToml = toToml(copyWf);
+      await saveWorkflow(newToml, `Duplicated from ${workflow.id}`);
+      toast.success(`Workflow duplicated as "${newName}"`, { id: toastId });
+      navigate(`/workflows/${newId}`);
+    } catch (err: unknown) {
+      toast.error(
+        `Failed to duplicate: ${err instanceof Error ? err.message : String(err)}`,
+        { id: toastId },
+      );
+    } finally {
+      setDuplicating(false);
+    }
+  };
+
+  const handleApplyAIAssistant = (updated: Workflow) => {
+    setWorkflow(updated);
+    setCurrentToml(toToml(updated));
+    setIsDirty(true);
+    setSelectedNode(null);
+  };
   const [consoleView, setConsoleView] = useState<AgentConsoleView>("console");
 
   // The canvas console runs the agent inside the active workspace.
@@ -276,6 +315,27 @@ export default function WorkflowEditorPage() {
 
           <button
             type="button"
+            onClick={() => setShowAIAssistant(true)}
+            className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-gradient-to-r from-indigo-950/80 via-purple-950/60 to-neutral-900 px-2 py-1.5 text-xs font-semibold text-indigo-200 hover:border-indigo-500 hover:text-white shadow-sm transition-all sm:px-3"
+            title="Mô tả bằng lời để AI Agent tự động tạo hoặc sửa workflow"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-indigo-400 animate-pulse" />
+            <span className="hidden sm:inline">AI Builder</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={duplicating}
+            onClick={handleDuplicate}
+            className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-700 hover:text-white transition-colors disabled:opacity-40 sm:px-3"
+            title="Duplicate this workflow as a new copy"
+          >
+            <Copy className="h-3.5 w-3.5 text-sky-400" />
+            <span className="hidden 2xl:inline">Duplicate</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setShowTomlDrawer(true)}
             className="flex items-center gap-1.5 rounded-lg border border-neutral-700 bg-neutral-800 px-2 py-1.5 text-xs font-medium text-neutral-200 hover:bg-neutral-700 sm:px-3"
           >
@@ -487,6 +547,15 @@ export default function WorkflowEditorPage() {
         defaultProvider={initialAgentProvider(selectedNode)}
         initialView={consoleView}
       />
+
+      {workflow && (
+        <WorkflowAIAssistantDrawer
+          open={showAIAssistant}
+          onClose={() => setShowAIAssistant(false)}
+          workflow={workflow}
+          onApplyWorkflow={handleApplyAIAssistant}
+        />
+      )}
     </div>
   );
 }

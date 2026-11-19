@@ -376,3 +376,36 @@ export function openMonitorStream(
   source.onerror = () => handlers.onStateChange?.("reconnecting");
   return () => source.close();
 }
+
+export interface CompleteLLMRequest {
+  provider?: string;
+  model?: string;
+  prompt: string;
+  system_prompt?: string;
+  temperature?: number;
+  output_format?: "json";
+}
+
+export interface CompleteLLMResponse {
+  text: string;
+  summary?: string;
+  model: string;
+  provider: string;
+  data?: unknown;
+}
+
+export async function completeLLM(
+  req: CompleteLLMRequest,
+): Promise<CompleteLLMResponse> {
+  const res = await fetch("/api/providers/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify(req),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `LLM request failed: HTTP ${res.status}`);
+  }
+  return data as CompleteLLMResponse;
+}

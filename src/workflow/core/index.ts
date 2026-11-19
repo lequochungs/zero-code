@@ -6,3 +6,4 @@ export * from "./validate.ts";
 export * from "./expr.ts";
 export * from "./registry.ts";
 export * from "./templates.ts";
+export * from "./ai-assistant.ts";

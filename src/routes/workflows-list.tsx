@@ -8,16 +8,20 @@ import {
   CheckCircle2,
   XCircle,
   Sparkles,
+  Copy,
 } from "lucide-react";
 import { toast } from "react-hot-toast";
 import { TemplateLibraryModal } from "../components/features/workflow/editor/TemplateLibraryModal";
 import {
   fetchWorkflows,
+  fetchWorkflow,
   deleteWorkflow,
   saveWorkflow,
   setWorkflowEnabled,
   type WorkflowSummary,
 } from "../workflow/client/api";
+import { parseToml } from "../workflow/core/parse";
+import { toToml } from "../workflow/core/stringify";
 
 const BLANK_WORKFLOW_TOML = `schema = "zero-code/workflow@1"
 id = "my-new-workflow"
@@ -40,6 +44,32 @@ export default function WorkflowsListPage() {
   const [loading, setLoading] = useState(true);
   const [showTemplatesModal, setShowTemplatesModal] = useState(false);
   const [pendingStatus, setPendingStatus] = useState<Set<string>>(new Set());
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+
+  const handleDuplicate = async (wf: WorkflowSummary) => {
+    if (duplicatingId) return;
+    setDuplicatingId(wf.id);
+    const toastId = toast.loading(`Duplicating "${wf.name}"...`);
+    try {
+      const details = await fetchWorkflow(wf.id);
+      const parsed = parseToml(details.toml);
+      const newId = `${parsed.id}-copy-${Date.now().toString(36).slice(-4)}`;
+      const newName = `${parsed.name || "Workflow"} (Copy)`;
+      parsed.id = newId;
+      parsed.name = newName;
+      const newToml = toToml(parsed);
+      await saveWorkflow(newToml, `Duplicated from ${wf.id}`);
+      toast.success(`Duplicated "${wf.name}" as "${newName}"`, { id: toastId });
+      load();
+    } catch (err: unknown) {
+      toast.error(
+        `Failed to duplicate: ${err instanceof Error ? err.message : String(err)}`,
+        { id: toastId },
+      );
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
 
   const load = () => {
     setLoading(true);
@@ -216,8 +246,17 @@ export default function WorkflowsListPage() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
+                      disabled={duplicatingId === wf.id}
+                      onClick={() => handleDuplicate(wf)}
+                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-800 hover:text-sky-400 transition-colors disabled:opacity-40"
+                      title="Duplicate Workflow"
+                    >
+                      <Copy className="h-4 w-4" />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => handleDelete(wf.id, wf.name)}
-                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-400"
+                      className="rounded-lg p-1.5 text-neutral-400 hover:bg-rose-500/10 hover:text-rose-400 transition-colors"
                       title="Delete Workflow"
                     >
                       <Trash2 className="h-4 w-4" />
