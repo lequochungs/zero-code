@@ -142,7 +142,9 @@ pub fn parse_workflow_toml(toml_content: &str) -> Result<serde_json::Value, Stri
 
 impl WorkflowStore {
     pub fn open(db_path: &Path) -> Arc<Self> {
-        let conn = Connection::open(db_path).expect("failed to open SQLite database");
+        let mut conn = Connection::open(db_path).expect("failed to open SQLite database");
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .expect("Set SQLite busy timeout");
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -179,7 +181,26 @@ impl WorkflowStore {
               error TEXT,
               started_at INTEGER NOT NULL,
               finished_at INTEGER,
+              agent_queue_managed INTEGER NOT NULL DEFAULT 0,
               FOREIGN KEY (workflow_id) REFERENCES workflows(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_resource_claims (
+              resource_key TEXT PRIMARY KEY,
+              run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_agent_limit (
+              id INTEGER PRIMARY KEY CHECK(id = 1),
+              capacity INTEGER NOT NULL CHECK(capacity > 0)
+            );
+            INSERT OR IGNORE INTO workflow_agent_limit(id, capacity) VALUES (1, 2);
+            CREATE TABLE IF NOT EXISTS workflow_agent_queue (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+              node_id TEXT NOT NULL,
+              lock_path TEXT NOT NULL,
+              state TEXT NOT NULL CHECK(state IN ('queued', 'running'))
             );
 
             CREATE TABLE IF NOT EXISTS run_steps (
@@ -248,6 +269,25 @@ impl WorkflowStore {
             ",
         )
         .expect("failed to initialize SQLite tables");
+        let migration = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .expect("Lock workflow queue migration");
+        let has_agent_queue_flag: bool = migration
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name='agent_queue_managed')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if !has_agent_queue_flag {
+            migration
+                .execute(
+                    "ALTER TABLE runs ADD COLUMN agent_queue_managed INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .expect("Add workflow agent queue migration flag");
+        }
+        migration.commit().expect("Commit workflow queue migration");
 
         // Nothing can be running yet: this process owns the in-memory sessions.
         // A leftover "running" row would make the UI spin forever again.
@@ -546,8 +586,8 @@ impl WorkflowStore {
             serde_json::to_string(trigger_payload).unwrap_or_else(|_| "{}".to_string());
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
-            "INSERT INTO runs (id, workflow_id, workflow_version, status, item_key, triggered_by, trigger_payload, started_at)
-             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7)",
+            "INSERT INTO runs (id, workflow_id, workflow_version, status, item_key, triggered_by, trigger_payload, started_at, agent_queue_managed)
+             VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, ?7, 1)",
             params![run_id, workflow_id, workflow_version, item_key, triggered_by, payload_str, now],
         );
         run_id
@@ -586,7 +626,7 @@ impl WorkflowStore {
             }
         }
         let id = format!("run_{}", uuid::Uuid::new_v4());
-        tx.execute("INSERT INTO runs (id,workflow_id,workflow_version,status,item_key,triggered_by,trigger_payload,started_at) VALUES (?1,?2,?3,'running',?4,?5,?6,?7)",params![id,workflow_id,version,item_key,by,payload.to_string(),now_ms()]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO runs (id,workflow_id,workflow_version,status,item_key,triggered_by,trigger_payload,started_at,agent_queue_managed) VALUES (?1,?2,?3,'running',?4,?5,?6,?7,1)",params![id,workflow_id,version,item_key,by,payload.to_string(),now_ms()]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(id)
     }
@@ -598,6 +638,192 @@ impl WorkflowStore {
         let _ = conn.execute(
             "UPDATE runs SET status = ?1, error = COALESCE(?2, error), finished_at = COALESCE(?3, finished_at) WHERE id = ?4",
             params![status, error, finished_at, run_id],
+        );
+    }
+
+    pub fn claim_resource(&self, run_id: &str, resource: &str) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM workflow_resource_claims WHERE run_id IN
+             (SELECT id FROM runs WHERE status NOT IN ('running','waiting'))",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        let owner: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM workflow_resource_claims WHERE resource_key=?1",
+                params![resource],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if owner.is_some_and(|owner| owner != run_id) {
+            return Err(format!("Another active run owns {resource}"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO workflow_resource_claims(resource_key,run_id) VALUES (?1,?2)",
+            params![resource, run_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn set_workflow_agent_limit(&self, capacity: usize) -> Result<(), String> {
+        if capacity == 0 || capacity > 10_000 {
+            return Err("WORKFLOW_MAX_CONCURRENT_AGENTS must be between 1 and 10000".into());
+        }
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_agent_limit SET capacity=?1 WHERE id=1",
+                params![capacity as i64],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn enqueue_workflow_agent(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        lock_path: &Path,
+    ) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO workflow_agent_queue(run_id,node_id,lock_path,state) VALUES (?1,?2,?3,'queued')",
+            params![run_id, node_id, lock_path.to_str().ok_or("Invalid agent lock path")?],
+        ).map_err(|e| e.to_string())?;
+        let id = conn.last_insert_rowid();
+        // A resumed run now executes under the new queue-aware runner.
+        conn.execute(
+            "UPDATE runs SET agent_queue_managed=1 WHERE id=?1",
+            params![run_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Atomic FIFO admission across all backend processes sharing this store.
+    /// An OS lock keeps each ticket alive; a crashed process releases it.
+    pub fn try_start_workflow_agent(&self, ticket: i64) -> Result<(bool, usize, usize), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id,lock_path FROM workflow_agent_queue")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for (id, path) in rows {
+            let abandoned = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(file) => match file.try_lock() {
+                    Ok(()) => true,
+                    Err(std::fs::TryLockError::WouldBlock) => false,
+                    Err(error) => return Err(format!("Cannot inspect agent ticket lock: {error}")),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(format!("Cannot inspect agent ticket: {error}")),
+            };
+            if abandoned {
+                tx.execute("DELETE FROM workflow_agent_queue WHERE id=?1", params![id])
+                    .map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let capacity: usize = tx
+            .query_row(
+                "SELECT capacity FROM workflow_agent_limit WHERE id=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let state: String = tx
+            .query_row(
+                "SELECT state FROM workflow_agent_queue WHERE id=?1",
+                params![ticket],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Agent queue ticket unavailable: {e}"))?;
+        if state == "running" {
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok((true, 0, capacity));
+        }
+        let running: usize = tx
+            .query_row(
+                "SELECT count(*) FROM workflow_agent_queue WHERE state='running'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        // Older workers cannot acquire tickets. During a rolling upgrade,
+        // reserve capacity until their existing workflow runs finish.
+        let legacy_runs: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT r.started_at,v.toml_content FROM runs r
+                 JOIN workflow_versions v ON v.workflow_id=r.workflow_id AND v.version=r.workflow_version
+                 WHERE r.agent_queue_managed=0 AND r.status='running'"
+            ).map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        let legacy_active = legacy_runs.iter().any(|(started, definition)| {
+            let Ok(workflow) = parse_workflow_toml(definition) else {
+                return true;
+            };
+            let minutes = workflow["limits"]["max_run_minutes"]
+                .as_i64()
+                .unwrap_or(60)
+                .clamp(1, 1440);
+            now_ms() < started.saturating_add(minutes * 60_000)
+                && workflow["nodes"]
+                    .as_array()
+                    .is_some_and(|nodes| nodes.iter().any(|n| n["type"] == "agent"))
+        });
+        let first: i64 = tx
+            .query_row(
+                "SELECT id FROM workflow_agent_queue WHERE state='queued' ORDER BY id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let admitted = !legacy_active && running < capacity && first == ticket;
+        if admitted {
+            tx.execute(
+                "UPDATE workflow_agent_queue SET state='running' WHERE id=?1",
+                params![ticket],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let position: usize = tx
+            .query_row(
+                "SELECT count(*) FROM workflow_agent_queue WHERE state='queued' AND id<=?1",
+                params![ticket],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((admitted, position, capacity))
+    }
+
+    pub fn release_workflow_agent(&self, ticket: i64) {
+        let _ = self.conn.lock().unwrap().execute(
+            "DELETE FROM workflow_agent_queue WHERE id=?1",
+            params![ticket],
         );
     }
 
@@ -920,7 +1146,7 @@ impl WorkflowStore {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
             "UPDATE run_steps SET status = ?1, error = COALESCE(?2, error), finished_at = ?3
-             WHERE run_id = ?4 AND status = 'running'",
+             WHERE run_id = ?4 AND status IN ('running','waiting')",
             params![status, error, now_ms(), run_id],
         );
     }
@@ -1375,6 +1601,52 @@ mod chat_store_tests {
 #[cfg(test)]
 mod workflow_claim_tests {
     use super::*;
+    #[test]
+    fn pr_claims_exclude_other_runs_and_release_terminal_owners() {
+        let path = std::env::temp_dir().join(format!("zc-resource-{}.db", uuid::Uuid::new_v4()));
+        let store = WorkflowStore::open(&path);
+        store
+            .save_workflow("id='fixture'\nname='Fixture'\n", None, None)
+            .unwrap();
+        let a = store
+            .create_claimed_run(
+                "fixture",
+                1,
+                "test",
+                &serde_json::json!({}),
+                Some("issue#1"),
+                true,
+            )
+            .unwrap();
+        let b = store
+            .create_claimed_run(
+                "fixture",
+                1,
+                "test",
+                &serde_json::json!({}),
+                Some("issue#2"),
+                true,
+            )
+            .unwrap();
+        let other_connection = WorkflowStore::open(&path);
+        store.claim_resource(&a, "github:pr:owner/repo#17").unwrap();
+        store.claim_resource(&a, "github:pr:owner/repo#17").unwrap();
+        assert!(other_connection
+            .claim_resource(&b, "github:pr:owner/repo#17")
+            .is_err());
+        other_connection
+            .claim_resource(&b, "github:pr:owner/repo#18")
+            .unwrap();
+        store.update_run_status(&a, "waiting", None);
+        assert!(other_connection
+            .claim_resource(&b, "github:pr:owner/repo#17")
+            .is_err());
+        store.update_run_status(&a, "succeeded", None);
+        other_connection
+            .claim_resource(&b, "github:pr:owner/repo#17")
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn active_and_paused_items_cannot_be_claimed_twice() {
         let path = std::env::temp_dir().join(format!("zc-claim-{}.db", uuid::Uuid::new_v4()));

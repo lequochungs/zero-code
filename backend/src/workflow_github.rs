@@ -117,7 +117,9 @@ async fn find_pr(repo: &str, marker: &str) -> Result<Value, String> {
             .iter()
             .find(|pr| pr["body"].as_str().unwrap_or("").contains(marker))
         {
-            return Ok(json!({"exists":true,"number":pr["number"],"url":pr["html_url"]}));
+            return Ok(
+                json!({"exists":true,"number":pr["number"],"url":pr["html_url"],"state":pr["state"]}),
+            );
         }
         if list.len() < 100 {
             return Ok(json!({"exists":false}));
@@ -125,6 +127,53 @@ async fn find_pr(repo: &str, marker: &str) -> Result<Value, String> {
     }
     Err("Too many PRs to finish duplicate check safely".into())
 }
+
+pub async fn pull_request(repo: &str, number: u64) -> Result<Value, String> {
+    repo_param(&json!({"repo":repo}))?;
+    if number == 0 {
+        return Err("Pull request number must be positive".into());
+    }
+    let pr = request(
+        reqwest::Method::GET,
+        &format!("/repos/{repo}/pulls/{number}"),
+        None,
+    )
+    .await?;
+    if pr["number"].as_u64() != Some(number)
+        || !pr["base"]["repo"]["full_name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+    {
+        return Err("GitHub returned a different pull request repository or number".into());
+    }
+    Ok(pr)
+}
+
+pub fn pr_snapshot(repo: &str, pr: &Value) -> Result<Value, String> {
+    if pr["state"] != "open" || pr["merged"] == true {
+        return Err("Pull request must still be open and unmerged".into());
+    }
+    if !pr["head"]["repo"]["full_name"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+    {
+        return Err("Automatic fixes require a PR branch in the selected repository; fork PRs are not supported".into());
+    }
+    for part in ["head", "base"] {
+        for field in ["ref", "sha"] {
+            if pr[part][field].as_str().is_none_or(|s| s.is_empty()) {
+                return Err(format!("PR {part}.{field} is missing"));
+            }
+        }
+    }
+    Ok(json!({
+        "number":pr["number"], "url":pr["html_url"], "repository":repo,
+        "head_branch":pr["head"]["ref"], "head_sha":pr["head"]["sha"],
+        "base_branch":pr["base"]["ref"], "base_sha":pr["base"]["sha"],
+        "title":pr["title"], "body":pr["body"]
+    }))
+}
+
 pub async fn execute(action: &str, params: &Value) -> Result<Value, String> {
     let repo = repo_param(params)?;
     match action {
@@ -141,7 +190,10 @@ pub async fn execute(action: &str, params: &Value) -> Result<Value, String> {
             }
             let marker = format!("<!-- zero-code:issue={repo}#{number} -->");
             let pr = find_pr(repo, &marker).await?;
-            Ok(json!({"issue":issue,"marker":marker,"pr_exists":pr["exists"],"pr_url":pr["url"]}))
+            Ok(
+                json!({"issue":issue,"marker":marker,"pr_exists":pr["exists"],"pr_url":pr["url"],
+                "pr_number":pr["number"],"pr_state":pr["state"]}),
+            )
         }
         "issue.create" => {
             let title = params["title"]
@@ -193,6 +245,13 @@ pub async fn execute(action: &str, params: &Value) -> Result<Value, String> {
             )
             .await?;
             Ok(json!({"labels": labels}))
+        }
+        "pull_request.get" => {
+            let number = params["pull_number"]
+                .as_u64()
+                .or_else(|| params["pull_number"].as_str()?.parse().ok())
+                .ok_or("Pull request number is required")?;
+            pr_snapshot(repo, &pull_request(repo, number).await?)
         }
         "pull_request.create" => {
             let marker = params["marker"].as_str().unwrap_or("");

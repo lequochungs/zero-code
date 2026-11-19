@@ -279,10 +279,56 @@ When `workspace_from` is omitted, Agent and Shell nodes use the backend workspac
 A `worktree` node always requires a preceding Workspace reference. Worktrees are
 retained for inspection after both successful and failed runs.
 
+The Issue → PR template installs npm dependencies in the fresh worktree before
+starting the agent. It includes devDependencies even when the backend runs with
+`NODE_ENV=production`, so TypeScript, test runners, and build tools are available.
+An installation failure stops the run before spending an agent attempt. Adapt
+the preparation and check commands to the selected repository's package manager.
+
+After publishing, a reviewer agent reviews the exact PR head and fixes defects
+directly in the implementer's worktree and local branch. Verification runs before
+the runner pushes fixes to the existing PR branch. Failed checks return to the
+reviewer; unresolved findings trigger another review, with at most three
+attempts per node. Malformed review output fails the run.
+An existing open issue PR enters this review/fix path directly; closed or merged
+PRs are skipped. Fork PRs are rejected for automatic fixes.
+
+Agent `budget.max_minutes` limits each attempt. `budget.max_retries` (0–3,
+default 0) allows bounded continuations after a timeout: the previous agent
+stops before a new session continues in the same worktree and branch, preserving
+partial edits. Cancellation and provider errors are not retried, and the total
+workflow time limit still applies. The Issue → PR template allows 45 minutes
+per implementation attempt, 35 per review attempt, and one timeout retry each.
+
+Workflow agent nodes share a FIFO queue with **2 active agents** by default,
+across all workflows and backend workers using the same database. Set
+`WORKFLOW_MAX_CONCURRENT_AGENTS` to a positive integer and restart the backend
+to change the shared limit; the value is persisted in SQLite. Waiting nodes
+show their queue position, support cancellation, and begin their agent time
+budget only after admission. Tickets are released after agent shutdown or
+reclaimed after a crashed worker. Chat agents do not enter this queue.
+During an upgrade, runs already owned by an older worker finish before new
+agents are admitted, so installing the limit does not interrupt their edits.
+
+Each run creates its own local branch, worktree, fetch refs, and agent provider
+configuration. Before and after agent/shell steps, the backend verifies the
+worktree root, owning run, exact local branch, Git directory, origin, and starting
+commit ancestry. A database claim excludes other active runs of the same PR,
+including across workflow definitions and backend processes; different PRs can
+run concurrently. Updates require the expected PR head and a fast-forward
+ancestor check plus an atomic SHA lease. A changed remote head, wrong checkout,
+or retargeted/closed PR stops the update instead of overwriting another change.
+The runner verifies the remote head again before reporting success. These
+checks protect workflow routing; full-access agents still share the host OS.
+Workflow steps using the shared CUA desktop take turns, while other PR work
+continues concurrently, so two workflow agents cannot drive the same browser
+and pointer at once.
+
 The Rust GitHub actions implemented for this flow are `issue.get` (reads the full
-issue and checks existing PR markers), `git/publish` (commits and pushes the
-managed worktree branch), and `pull_request.create` (creates a draft PR in the
-template). GitHub polling and actions use the backend user's saved GitHub CLI
+issue and checks existing PR markers), `pull_request.get` (pins and verifies the
+current PR head), `git/publish` (commits and pushes the managed worktree branch),
+and `pull_request.create` (creates a draft PR in the template).
+GitHub polling and actions use the backend user's saved GitHub CLI
 login (`gh auth login`); `gh` must be on the backend's PATH. No additional token
 entry is needed. Set `GITHUB_TOKEN` or `GH_TOKEN` to override that login.
 The account needs access to the target repository. Configure Git push
@@ -290,12 +336,14 @@ authentication and author identity separately.
 `GITHUB_API_URL` defaults to `https://api.github.com` and can point to a
 local fixture for testing. Git credentials and API credentials are separate.
 The `git/publish` action commits changes in the referenced managed worktree and
-pushes without force. No changes, Git errors, and API failures fail the run.
+pushes without rewriting history. No changes, Git errors, and API failures fail
+the initial publish; a review fix may explicitly allow an unchanged checkout.
 
 The template uses a repository/issue item key with `concurrency = "skip"` to
 reject overlapping runs, including paused runs. PR bodies contain an issue marker
-so repeat runs skip existing open, closed, or merged PRs. Failed checks return
-to the agent with their output, with at most two retries. Test progress and step
+so repeat runs review existing open PRs and skip closed or merged PRs. Failed
+checks return to the agent with their output, with at most three attempts per
+node. Test progress and step
 outputs can be reopened after a page reload. Template imports receive unique IDs.
 
 The backend polls configured GitHub issue triggers every 60 seconds by default
@@ -402,6 +450,7 @@ All configuration is handled through environment variables:
 | `INITIAL_AGENT_MODE`          | `agent-full-access`                           | Default permission preset for ACP agent sessions              |
 | `WORKFLOW_AGENT_AUTO_APPROVE` | unset                                         | Set to `1` to auto-approve tool permissions in headless runs  |
 | `WORKFLOW_AGENT_SIMULATE`     | unset                                         | Set to `1` to mock agent responses deterministically offline  |
+| `WORKFLOW_MAX_CONCURRENT_AGENTS` | `2` (persisted)                            | Shared workflow agent limit; excess nodes queue; chat excluded |
 | `ZC_CUA_VIEWER_PORT`          | `6081`                                        | Host port mapped to the TryCua websockify noVNC server        |
 | `ZC_CUA_VIEWER_BASE_URL`      | unset                                         | External URL for noVNC viewer when deployed behind proxy      |
 | `ZC_CUA_VIEWER_WS_PATH`       | `cua-vnc/websockify`                          | WebSocket path for noVNC websockify traffic                   |

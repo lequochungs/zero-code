@@ -55,9 +55,11 @@ export interface WorkspaceNode extends BaseNode {
 export interface WorktreeNode extends BaseNode {
   type: "worktree";
   workspace_from: string;
+  pull_number?: string;
 }
 
 export interface AgentNode extends BaseNode {
+  read_only?: boolean;
   workspace_from?: string;
   llm_provider?: string;
   model?: string;

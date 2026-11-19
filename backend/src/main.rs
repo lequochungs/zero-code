@@ -7,6 +7,7 @@ mod providers;
 mod scheduler;
 mod store;
 mod terminal;
+mod workflow_agent_queue;
 mod workflow_git;
 mod workflow_github;
 mod workflow_linear;
@@ -218,6 +219,13 @@ async fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| root_dir.join("workflows.db"));
     let store = WorkflowStore::open(&db_path);
+    if let Ok(raw) = env::var("WORKFLOW_MAX_CONCURRENT_AGENTS") {
+        let capacity = workflow_agent_queue::parse_limit(&raw)
+            .expect("Invalid workflow agent concurrency limit");
+        store
+            .set_workflow_agent_limit(capacity)
+            .expect("Set workflow agent concurrency limit");
+    }
 
     let providers = providers::ProviderRegistry::open(&data_dir).expect("Open provider registry");
     let state = Arc::new(AppState {

@@ -2,7 +2,21 @@
 use crate::AppState;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::process::Command;
+
+pub async fn lock_worktree(cwd: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks = Mutex<std::collections::HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<Locks> = OnceLock::new();
+    let lock = {
+        let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap();
+        locks.retain(|_, value| value.strong_count() > 0);
+        let lock = locks.get(cwd).and_then(Weak::upgrade).unwrap_or_default();
+        locks.insert(cwd.to_path_buf(), Arc::downgrade(&lock));
+        lock
+    };
+    lock.lock_owned().await
+}
 
 pub async fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
@@ -69,7 +83,9 @@ pub async fn resolve_workspace(state: &AppState, node: &Value) -> Result<Value, 
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
     git(&cwd, &["check-ref-format", "--branch", base]).await?;
-    Ok(json!({"workspace_id":id, "cwd":cwd, "repository":repo, "base_branch":base}))
+    Ok(
+        json!({"workspace_id":id, "cwd":cwd, "repository":repo, "base_branch":base,"origin_url":remote}),
+    )
 }
 
 pub fn referenced_cwd(node: &Value, context: &Value) -> Result<Option<PathBuf>, String> {
@@ -89,6 +105,7 @@ pub async fn create_worktree(
     run_id: &str,
     node_id: &str,
     source: &Value,
+    pr: Option<&Value>,
 ) -> Result<Value, String> {
     let cwd = Path::new(
         source["cwd"]
@@ -98,15 +115,87 @@ pub async fn create_worktree(
     let base = source["base_branch"]
         .as_str()
         .ok_or("Missing base branch")?;
-    // Always fetch the requested branch; stale local branches must not become the PR base.
-    git(cwd, &["fetch", "--no-tags", "origin", base]).await?;
-    let commit = git(cwd, &["rev-parse", "--verify", "FETCH_HEAD^{commit}"]).await?;
+    let origin = git(cwd, &["remote", "get-url", "origin"]).await?;
+    let push_origin = git(cwd, &["remote", "get-url", "--push", "origin"]).await?;
+    if source["origin_url"]
+        .as_str()
+        .is_some_and(|expected| expected != origin)
+        || repository(&origin).is_some_and(|repo| {
+            !source["repository"]
+                .as_str()
+                .is_some_and(|expected| expected.eq_ignore_ascii_case(&repo))
+        })
+    {
+        return Err("Workspace origin changed after repository selection".into());
+    }
+    if origin != push_origin
+        && !repository(&push_origin)
+            .zip(repository(&origin))
+            .is_some_and(|(push, fetch)| push.eq_ignore_ascii_case(&fetch))
+    {
+        return Err("Origin push URL points to a different repository".into());
+    }
     let digest = |s: &str| {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(s.as_bytes()))[..16].to_string()
     };
     let key = format!("{}-{}", digest(run_id), digest(node_id));
     let branch = format!("zero-code/{key}");
+    git(cwd, &["check-ref-format", "--branch", base]).await?;
+    let base_ref = format!("refs/zero-code/{key}/base");
+    // FETCH_HEAD and remote-tracking branches are shared by every worktree.
+    // Resolve only refs unique to this run, including during concurrent fetches.
+    let base_spec = format!("refs/heads/{base}:{base_ref}");
+    let head_ref = format!("refs/zero-code/{key}/head");
+    if let Some(pr) = pr {
+        if pr["base_branch"].as_str() != Some(base) {
+            return Err("PR base branch does not match the selected workspace base".into());
+        }
+        let number = pr["number"].as_u64().ok_or("Missing PR number")?;
+        let head_spec = format!("refs/pull/{number}/head:{head_ref}");
+        git(
+            cwd,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                &origin,
+                &base_spec,
+                &head_spec,
+            ],
+        )
+        .await?;
+    } else {
+        git(
+            cwd,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                &origin,
+                &base_spec,
+            ],
+        )
+        .await?;
+    }
+    let base_commit = git(
+        cwd,
+        &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
+    )
+    .await?;
+    let commit = if let Some(pr) = pr {
+        let commit = git(
+            cwd,
+            &["rev-parse", "--verify", &format!("{head_ref}^{{commit}}")],
+        )
+        .await?;
+        if Some(commit.as_str()) != pr["head_sha"].as_str() {
+            return Err("PR head changed during checkout; start a new run".into());
+        }
+        commit
+    } else {
+        base_commit.clone()
+    };
     let parent = data_dir.join("worktrees");
     std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
     let parent = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
@@ -127,16 +216,174 @@ pub async fn create_worktree(
         ],
     )
     .await?;
-    Ok(
-        json!({"cwd":target,"branch":branch,"base_commit":commit,"base_branch":base,
-        "repository":source["repository"],"workspace_id":source["workspace_id"]}),
+    let common = git(
+        &target,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
+    .await?;
+    let git_dir = git(&target, &["rev-parse", "--absolute-git-dir"]).await?;
+    Ok(json!({
+        "cwd":target,"branch":branch,"base_commit":base_commit,"base_branch":base,
+        "start_commit":commit,"run_id":run_id,"git_common_dir":common,"git_dir":git_dir,
+        "origin_url":origin,"push_origin_url":push_origin,"push_branch":pr.map(|p| p["head_branch"].clone()).unwrap_or(json!(branch)),
+        "head_sha":pr.map(|p| p["head_sha"].clone()).unwrap_or(Value::Null),
+        "pull_number":pr.map(|p| p["number"].clone()).unwrap_or(Value::Null),
+        "repository":source["repository"],"workspace_id":source["workspace_id"]
+    }))
 }
 
-pub async fn publish(cwd: &Path, params: &Value) -> Result<Value, String> {
-    let branch = git(cwd, &["branch", "--show-current"]).await?;
-    if !branch.starts_with("zero-code/") {
-        return Err("Publish requires a managed zero-code worktree branch".into());
+pub async fn verify_binding(binding: &Value, run_id: &str) -> Result<PathBuf, String> {
+    if binding["run_id"].as_str() != Some(run_id) {
+        return Err("Worktree belongs to another run or has no run binding".into());
+    }
+    let cwd = PathBuf::from(
+        binding["cwd"]
+            .as_str()
+            .ok_or("Missing bound worktree path")?,
+    );
+    if std::fs::canonicalize(&cwd).map_err(|e| e.to_string())? != cwd {
+        return Err("Worktree path changed".into());
+    }
+    for (args, expected, label) in [
+        (
+            vec!["rev-parse", "--show-toplevel"],
+            &binding["cwd"],
+            "root",
+        ),
+        (
+            vec!["branch", "--show-current"],
+            &binding["branch"],
+            "branch",
+        ),
+        (
+            vec!["rev-parse", "--absolute-git-dir"],
+            &binding["git_dir"],
+            "Git directory",
+        ),
+        (
+            vec!["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            &binding["git_common_dir"],
+            "repository",
+        ),
+        (
+            vec!["remote", "get-url", "origin"],
+            &binding["origin_url"],
+            "origin",
+        ),
+        (
+            vec!["remote", "get-url", "--push", "origin"],
+            &binding["push_origin_url"],
+            "push origin",
+        ),
+    ] {
+        if Some(git(&cwd, &args).await?.as_str()) != expected.as_str() {
+            return Err(format!("Worktree {label} no longer matches this run"));
+        }
+    }
+    let start = binding["start_commit"]
+        .as_str()
+        .ok_or("Missing bound starting commit")?;
+    git(&cwd, &["merge-base", "--is-ancestor", start, "HEAD"])
+        .await
+        .map_err(|_| "Worktree history no longer descends from its bound starting commit")?;
+    Ok(cwd)
+}
+
+pub async fn verify_pr_binding(binding: &Value, snapshot: &Value) -> Result<(), String> {
+    if binding["repository"] != snapshot["repository"]
+        || binding["push_branch"] != snapshot["head_branch"]
+        || binding["base_branch"] != snapshot["base_branch"]
+        || binding["pull_number"]
+            .as_u64()
+            .is_some_and(|n| Some(n) != snapshot["number"].as_u64())
+    {
+        return Err("PR repository, number, or branches do not match this worktree".into());
+    }
+    let cwd = Path::new(binding["cwd"].as_str().ok_or("Missing worktree path")?);
+    if git(cwd, &["rev-parse", "HEAD"]).await? != snapshot["head_sha"].as_str().unwrap_or("") {
+        return Err("PR head changed or local checkout is not the exact PR head".into());
+    }
+    Ok(())
+}
+
+pub async fn review_fingerprint(cwd: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for args in [
+        vec!["rev-parse", "HEAD"],
+        vec!["status", "--porcelain", "--untracked-files=all"],
+        vec!["diff", "--binary", "HEAD"],
+    ] {
+        let value = git(cwd, &args).await?;
+        digest.update(value.len().to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    let untracked = git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    let mut bytes = 0u64;
+    for path in untracked.split('\0').filter(|s| !s.is_empty()) {
+        let path = cwd.join(path);
+        let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        digest.update(metadata.len().to_le_bytes());
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(path).map_err(|e| e.to_string())?;
+            digest.update(target.as_os_str().as_encoded_bytes());
+        } else {
+            bytes = bytes.saturating_add(metadata.len());
+            if bytes > 25 * 1024 * 1024 {
+                return Err("Too many untracked bytes to verify a read-only review".into());
+            }
+            digest.update(std::fs::read(path).map_err(|e| e.to_string())?);
+        }
+    }
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub async fn publish(cwd: &Path, params: &Value, binding: &Value) -> Result<Value, String> {
+    verify_binding(binding, binding["run_id"].as_str().unwrap_or("")).await?;
+    let branch = binding["push_branch"]
+        .as_str()
+        .ok_or("Missing bound push branch")?;
+    git(cwd, &["check-ref-format", "--branch", branch]).await?;
+    let expected = params["expected_head"].as_str().filter(|s| !s.is_empty());
+    if let Some(expected) = expected {
+        // The lease is an atomic compare-and-swap, never permission to rewrite history.
+        git(cwd, &["merge-base", "--is-ancestor", expected, "HEAD"])
+            .await
+            .map_err(|_| {
+                "Update must descend from the expected PR head; refusing history rewrite"
+            })?;
+    }
+    if let Some(number) = params["pull_number"]
+        .as_u64()
+        .or_else(|| params["pull_number"].as_str()?.parse().ok())
+    {
+        let repo = binding["repository"]
+            .as_str()
+            .ok_or("Missing bound repository")?;
+        let snapshot = crate::workflow_github::pr_snapshot(
+            repo,
+            &crate::workflow_github::pull_request(repo, number).await?,
+        )?;
+        if snapshot["head_branch"].as_str() != Some(branch)
+            || snapshot["base_branch"] != binding["base_branch"]
+            || snapshot["head_sha"].as_str() != expected
+            || binding["pull_number"].as_u64().is_some_and(|n| n != number)
+        {
+            return Err(
+                "PR changed since review or does not match this worktree; refusing push".into(),
+            );
+        }
+    }
+    let refname = format!("refs/heads/{branch}");
+    let push_url = binding["push_origin_url"]
+        .as_str()
+        .ok_or("Missing bound push URL")?;
+    let remote = git(cwd, &["ls-remote", "--heads", push_url, &refname]).await?;
+    let remote_sha = remote.split_whitespace().next();
+    if remote_sha != expected {
+        return Err(
+            "Remote branch changed or already exists; refusing to publish stale code".into(),
+        );
     }
     let message = params["message"]
         .as_str()
@@ -144,21 +391,26 @@ pub async fn publish(cwd: &Path, params: &Value) -> Result<Value, String> {
         .ok_or("Commit message is required")?;
     git(cwd, &["add", "--all"]).await?;
     let staged = git(cwd, &["diff", "--cached", "--name-only"]).await?;
-    if staged.is_empty() {
+    if staged.is_empty() && params["allow_empty"] != true {
         return Err("Agent produced no changes to publish".into());
     }
-    git(cwd, &["commit", "-m", message]).await?;
+    if !staged.is_empty() {
+        git(cwd, &["commit", "-m", message]).await?;
+    }
+    verify_binding(binding, binding["run_id"].as_str().unwrap_or("")).await?;
     git(
         cwd,
         &[
             "push",
-            "--set-upstream",
-            "origin",
-            &format!("HEAD:refs/heads/{branch}"),
+            &format!("--force-with-lease={refname}:{}", expected.unwrap_or("")),
+            push_url,
+            &format!("HEAD:{refname}"),
         ],
     )
     .await?;
-    Ok(json!({"branch":branch,"commit":git(cwd, &["rev-parse","HEAD"]).await?}))
+    Ok(
+        json!({"branch":branch,"commit":git(cwd, &["rev-parse","HEAD"]).await?,"changed":!staged.is_empty()}),
+    )
 }
 
 #[cfg(test)]
@@ -187,6 +439,205 @@ mod tests {
 mod isolation_tests {
     use super::*;
     #[tokio::test]
+    async fn review_detects_edits_to_preexisting_untracked_files() {
+        let (root, source) = fixture().await;
+        let cwd = Path::new(source["cwd"].as_str().unwrap());
+        std::fs::write(cwd.join("note.txt"), "before review").unwrap();
+        let before = review_fingerprint(cwd).await.unwrap();
+        std::fs::write(cwd.join("note.txt"), "after review").unwrap();
+        assert_ne!(review_fingerprint(cwd).await.unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    async fn fixture() -> (PathBuf, Value) {
+        let root = std::env::temp_dir().join(format!("zc-pr-isolation-{}", uuid::Uuid::new_v4()));
+        let source = root.join("source");
+        let remote = root.join("remote.git");
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "-b", "main"]).await.unwrap();
+        git(&source, &["config", "user.name", "Fixture"])
+            .await
+            .unwrap();
+        git(&source, &["config", "user.email", "fixture@example.test"])
+            .await
+            .unwrap();
+        std::fs::write(source.join("file.txt"), "base").unwrap();
+        git(&source, &["add", "."]).await.unwrap();
+        git(&source, &["commit", "-m", "base"]).await.unwrap();
+        git(&source, &["init", "--bare", remote.to_str().unwrap()])
+            .await
+            .unwrap();
+        git(
+            &source,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        git(&source, &["push", "origin", "main"]).await.unwrap();
+        (
+            root,
+            json!({"cwd":source,"base_branch":"main","repository":"fixture/project","workspace_id":"fixture"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn concurrent_fetches_pin_distinct_bases_and_preserve_source() {
+        let (root, source) = fixture().await;
+        let mut changed_origin = source.clone();
+        changed_origin["origin_url"] = json!("a different remote");
+        assert!(
+            create_worktree(&root, "wrong-origin", "tree", &changed_origin, None)
+                .await
+                .unwrap_err()
+                .contains("origin changed")
+        );
+        let cwd = Path::new(source["cwd"].as_str().unwrap());
+        let original = git(cwd, &["rev-parse", "HEAD"]).await.unwrap();
+        git(cwd, &["switch", "-c", "other"]).await.unwrap();
+        std::fs::write(cwd.join("file.txt"), "other").unwrap();
+        git(cwd, &["commit", "-am", "other base"]).await.unwrap();
+        let other_sha = git(cwd, &["rev-parse", "HEAD"]).await.unwrap();
+        git(cwd, &["push", "origin", "other"]).await.unwrap();
+        git(cwd, &["switch", "main"]).await.unwrap();
+        std::fs::write(cwd.join("file.txt"), "dirty source").unwrap();
+        let mut other = source.clone();
+        other["base_branch"] = json!("other");
+        let (a, b) = tokio::join!(
+            create_worktree(&root, "run-a", "tree", &source, None),
+            create_worktree(&root, "run-b", "tree", &other, None)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a["start_commit"], original);
+        assert_eq!(b["start_commit"], other_sha);
+        assert_ne!(a["cwd"], b["cwd"]);
+        assert_ne!(a["branch"], b["branch"]);
+        assert!(verify_binding(&a, "run-b").await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("file.txt")).unwrap(),
+            "dirty source"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_publishes_are_isolated_and_stale_updates_fail_closed() {
+        let (root, source) = fixture().await;
+        let (a, b) = tokio::join!(
+            create_worktree(&root, "run-a", "tree", &source, None),
+            create_worktree(&root, "run-b", "tree", &source, None)
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let ac = Path::new(a["cwd"].as_str().unwrap());
+        let bc = Path::new(b["cwd"].as_str().unwrap());
+        std::fs::write(ac.join("file.txt"), "PR A").unwrap();
+        std::fs::write(bc.join("file.txt"), "PR B").unwrap();
+        let params = json!({"message":"Fixture change"});
+        let (ap, bp) = tokio::join!(publish(ac, &params, &a), publish(bc, &params, &b));
+        let (ap, bp) = (ap.unwrap(), bp.unwrap());
+        assert_ne!(ap["commit"], bp["commit"]);
+        assert_eq!(
+            git(
+                ac,
+                &[
+                    "show",
+                    &format!("{}:file.txt", ap["commit"].as_str().unwrap())
+                ]
+            )
+            .await
+            .unwrap(),
+            "PR A"
+        );
+        assert_eq!(
+            git(
+                bc,
+                &[
+                    "show",
+                    &format!("{}:file.txt", bp["commit"].as_str().unwrap())
+                ]
+            )
+            .await
+            .unwrap(),
+            "PR B"
+        );
+        std::fs::write(ac.join("file.txt"), "reviewed PR A").unwrap();
+        let update = json!({"message":"Address review","expected_head":ap["commit"]});
+        let updated = publish(ac, &update, &a).await.unwrap();
+        assert_ne!(updated["commit"], ap["commit"]);
+        let empty = json!({"message":"No further changes","expected_head":updated["commit"],"allow_empty":true});
+        assert_eq!(publish(ac, &empty, &a).await.unwrap()["changed"], false);
+        let remote = root.join("remote.git");
+        let refname = format!("refs/heads/{}", a["push_branch"].as_str().unwrap());
+        git(
+            &remote,
+            &["update-ref", &refname, bp["commit"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        std::fs::write(ac.join("file.txt"), "stale A update").unwrap();
+        let update = json!({"message":"Stale update","expected_head":updated["commit"]});
+        assert!(publish(ac, &update, &a)
+            .await
+            .unwrap_err()
+            .contains("Remote branch changed"));
+        assert_eq!(
+            git(&remote, &["rev-parse", &refname]).await.unwrap(),
+            bp["commit"].as_str().unwrap()
+        );
+        git(ac, &["switch", "-c", "zero-code/wrong"]).await.unwrap();
+        assert!(verify_binding(&a, "run-a")
+            .await
+            .unwrap_err()
+            .contains("branch"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn existing_pr_uses_exact_head_in_a_new_local_branch() {
+        let (root, source) = fixture().await;
+        let cwd = Path::new(source["cwd"].as_str().unwrap());
+        git(cwd, &["switch", "-c", "feature"]).await.unwrap();
+        std::fs::write(cwd.join("file.txt"), "PR change").unwrap();
+        git(cwd, &["commit", "-am", "PR"]).await.unwrap();
+        let sha = git(cwd, &["rev-parse", "HEAD"]).await.unwrap();
+        git(
+            cwd,
+            &[
+                "push",
+                "origin",
+                "HEAD:refs/heads/feature",
+                "HEAD:refs/pull/17/head",
+            ],
+        )
+        .await
+        .unwrap();
+        git(cwd, &["switch", "main"]).await.unwrap();
+        let pr = json!({"number":17,"repository":"fixture/project","head_branch":"feature","head_sha":sha,"base_branch":"main"});
+        let tree = create_worktree(&root, "review-17", "tree", &source, Some(&pr))
+            .await
+            .unwrap();
+        assert_ne!(tree["branch"], "feature");
+        assert_eq!(tree["push_branch"], "feature");
+        assert_eq!(
+            git(
+                Path::new(tree["cwd"].as_str().unwrap()),
+                &["rev-parse", "HEAD"]
+            )
+            .await
+            .unwrap(),
+            sha
+        );
+        verify_binding(&tree, "review-17").await.unwrap();
+        verify_pr_binding(&tree, &pr).await.unwrap();
+        let mut wrong = pr.clone();
+        wrong["number"] = json!(18);
+        assert!(verify_pr_binding(&tree, &wrong).await.is_err());
+        assert_eq!(
+            git(cwd, &["branch", "--show-current"]).await.unwrap(),
+            "main"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn worktree_tracks_fetched_base_without_touching_dirty_source() {
         let root = std::env::temp_dir().join(format!("zc-worktree-{}", uuid::Uuid::new_v4()));
         let source = root.join("source");
@@ -210,7 +661,9 @@ mod isolation_tests {
         .unwrap();
         std::fs::write(source.join("file.txt"), "dirty user edit").unwrap();
         let ctx = json!({"cwd":source,"base_branch":"main","repository":"fixture/project","workspace_id":"fixture"});
-        let tree = create_worktree(&root, "run-a", "tree", &ctx).await.unwrap();
+        let tree = create_worktree(&root, "run-a", "tree", &ctx, None)
+            .await
+            .unwrap();
         let cwd = Path::new(tree["cwd"].as_str().unwrap());
         assert_eq!(
             std::fs::read_to_string(cwd.join("file.txt")).unwrap(),
@@ -220,9 +673,13 @@ mod isolation_tests {
             std::fs::read_to_string(source.join("file.txt")).unwrap(),
             "dirty user edit"
         );
-        assert!(create_worktree(&root, "run-a", "tree", &ctx).await.is_err());
+        assert!(create_worktree(&root, "run-a", "tree", &ctx, None)
+            .await
+            .is_err());
         assert_ne!(
-            create_worktree(&root, "run-b", "tree", &ctx).await.unwrap()["branch"],
+            create_worktree(&root, "run-b", "tree", &ctx, None)
+                .await
+                .unwrap()["branch"],
             tree["branch"]
         );
         std::fs::remove_dir_all(root).unwrap();

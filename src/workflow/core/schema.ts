@@ -60,11 +60,13 @@ export const WorkspaceNodeSchema = BaseNodeSchema.extend({
 export const WorktreeNodeSchema = BaseNodeSchema.extend({
   type: z.literal("worktree"),
   workspace_from: z.string().min(1, "Select a Workspace node"),
+  pull_number: z.string().optional(),
 });
 
 export const AgentNodeSchema = BaseNodeSchema.extend({
   type: z.literal("agent"),
   workspace_from: z.string().optional(),
+  read_only: z.boolean().optional(),
   llm_provider: z.string().optional(),
   model: z.string().optional(),
   provider: z.string().default("codex"),
@@ -76,7 +78,7 @@ export const AgentNodeSchema = BaseNodeSchema.extend({
   budget: z
     .object({
       max_minutes: z.number().positive().optional(),
-      max_retries: z.number().int().nonnegative().optional(),
+      max_retries: z.number().int().min(0).max(3).optional(),
     })
     .optional(),
 });

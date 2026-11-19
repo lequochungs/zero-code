@@ -722,6 +722,8 @@ fn conversation_summary(conv: &crate::store::ChatConversationRecord) -> serde_js
     })
 }
 
+pub const AGENT_STEP_TIMEOUT: &str = "Agent step timed out";
+
 pub async fn run_acp_agent_step(
     data_dir: &Path,
     provider: &str,
@@ -731,6 +733,8 @@ pub async fn run_acp_agent_step(
     llm_provider: Option<&str>,
     model: Option<&str>,
     workspace_cwd: &Path,
+    budget: Duration,
+    cancelled: impl std::future::Future<Output = ()> + Send,
 ) -> Result<serde_json::Value, String> {
     if provider == "simulate" || env::var("WORKFLOW_AGENT_SIMULATE").as_deref() == Ok("1") {
         let summary = format!(
@@ -750,7 +754,12 @@ pub async fn run_acp_agent_step(
     let desired_model =
         model.or_else(|| selected_provider.as_ref().map(|p| p.default_model.as_str()));
     if let Some(p) = &selected_provider {
-        extra_env.extend(p.engine_env(data_dir, provider, model)?);
+        // Workflow agents must not race with chat or other runs writing a
+        // provider's config, model catalog, instructions, or session home.
+        let runtime_dir = data_dir
+            .join("workflow-agent-runtime")
+            .join(uuid::Uuid::new_v4().to_string());
+        extra_env.extend(p.engine_env(&runtime_dir, provider, model)?);
     }
     let cwd = workspace_cwd.to_path_buf();
     let cwd_str = cwd.to_string_lossy().to_string();
@@ -809,7 +818,7 @@ pub async fn run_acp_agent_step(
         .await
         .map_err(|err| format!("Failed to start {cmd_name}: {err}"))?;
 
-    let result = async {
+    let turn = async {
         client
             .call_within(
                 "initialize",
@@ -908,8 +917,23 @@ pub async fn run_acp_agent_step(
             "llm_provider": selected_provider.as_ref().map(|provider| provider.id.as_str()),
             "model": desired_model,
         }))
-    }
-    .await;
+    };
+    finish_workflow_turn(&client, turn, budget, cancelled).await
+}
+
+async fn finish_workflow_turn<T>(
+    client: &acp_sdk::SdkClient,
+    turn: impl std::future::Future<Output = Result<T, String>>,
+    budget: Duration,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> Result<T, String> {
+    // Complete teardown while the executor still owns the worktree/desktop
+    // locks. Dropping the agent future through an outer timeout orphaned it.
+    let result = tokio::select! {
+        result = turn => result,
+        _ = tokio::time::sleep(budget) => Err(AGENT_STEP_TIMEOUT.to_string()),
+        _ = cancelled => Err("Workflow run cancelled".to_string()),
+    };
 
     client.shutdown().await;
     result
@@ -3133,6 +3157,68 @@ pub async fn delete_chat_conversation(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn workflow_timeout_and_cancel_stop_the_agent_before_returning() {
+        use super::*;
+        for cancelled in [false, true] {
+            let root = std::env::temp_dir().join(format!("zc-agent-stop-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let client =
+                acp_sdk::spawn(
+                    "/bin/sh",
+                    &["-c".into(), "echo $$ > agent.pid; exec sleep 300".into()],
+                    root.to_str().unwrap(),
+                    &HashMap::new(),
+                    acp_sdk::Hooks {
+                        on_notification: |_: String, _: serde_json::Value| {},
+                        on_permission: |_: serde_json::Value,
+                                        _: agent_client_protocol::v1::Responder<
+                            serde_json::Value,
+                        >| {},
+                        on_exit: |_: String| {},
+                    },
+                )
+                .await
+                .unwrap();
+            let pid_file = root.join("agent.pid");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !pid_file.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let pid = std::fs::read_to_string(pid_file).unwrap();
+            let process = PathBuf::from(format!("/proc/{}", pid.trim()));
+            assert!(process.exists());
+            let error = finish_workflow_turn::<()>(
+                &client,
+                std::future::pending(),
+                Duration::from_millis(20),
+                async {
+                    if !cancelled {
+                        std::future::pending::<()>().await;
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                if cancelled {
+                    "Workflow run cancelled"
+                } else {
+                    "Agent step timed out"
+                }
+            );
+            assert!(
+                !process.exists(),
+                "Agent must stop before its locks are released"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     use super::{
         agent_failure_message, provider_catalog_payload, turn_rows, workflow_permission_option,
     };

@@ -41,8 +41,25 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
       {
         id: "publish",
         name: "Commit and push",
-        description: "Commit changes and push the managed branch without force",
+        description:
+          "Commit and push the exact bound branch; reject stale heads and history rewrites",
         params: [
+          {
+            name: "expected_head",
+            label: "Expected remote commit (required for updates)",
+            type: "string",
+          },
+          {
+            name: "pull_number",
+            label: "Pull request number (for updates)",
+            type: "string",
+          },
+          {
+            name: "allow_empty",
+            label: "Allow no changes",
+            type: "boolean",
+            default: false,
+          },
           {
             name: "message",
             label: "Commit message",
@@ -209,6 +226,25 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
           {
             name: "label",
             label: "Label Name",
+            type: "string",
+            required: true,
+          },
+        ],
+      },
+      {
+        id: "pull_request.get",
+        name: "Read Pull Request",
+        description: "Read and pin an open same-repository PR head for review",
+        params: [
+          {
+            name: "repo",
+            label: "Repository (owner/repo)",
+            type: "string",
+            required: true,
+          },
+          {
+            name: "pull_number",
+            label: "Pull request number",
             type: "string",
             required: true,
           },
@@ -587,6 +623,7 @@ export const EXECUTABLE_ACTIONS = [
   "github/issue.comment",
   "github/label.add",
   "github/pull_request.create",
+  "github/pull_request.get",
   "github/pull_request.review",
   "github/pull_request.merge",
   "linear/issue.create",

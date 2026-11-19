@@ -622,7 +622,7 @@ async fn record_and_execute_node(
         context,
         None,
     );
-    match execute_node(runtime, node_id, context, nested).await {
+    match execute_node(runtime, node_id, context, nested, step_id).await {
         Ok(execution) => {
             let status = match execution.terminal {
                 Some(RunTerminal::Waiting) => "waiting",
@@ -637,10 +637,15 @@ async fn record_and_execute_node(
             Ok(execution)
         }
         Err(error) => {
+            let status = if runtime.is_cancelled() {
+                "cancelled"
+            } else {
+                "failed"
+            };
             runtime
                 .state
                 .store
-                .update_step(step_id, "failed", None, Some(&error));
+                .update_step(step_id, status, None, Some(&error));
             Err(format!("Error in node \"{node_id}\": {error}"))
         }
     }
@@ -651,6 +656,7 @@ fn execute_node<'a>(
     node_id: &'a str,
     context: &'a serde_json::Value,
     nested: bool,
+    step_id: i64,
 ) -> BoxFuture<'a, Result<NodeExec, String>> {
     async move {
         let node = runtime
@@ -666,11 +672,34 @@ fn execute_node<'a>(
                     crate::workflow_git::resolve_workspace(&runtime.state, &rendered).await?
                 } else {
                     let from = rendered["workspace_from"].as_str().unwrap_or("");
+                    let source = &context["nodes"][from]["output"];
+                    let requested_pr = &rendered["pull_number"];
+                    let pr = if !requested_pr.is_null() && requested_pr != "" {
+                        let number = requested_pr
+                            .as_u64()
+                            .or_else(|| requested_pr.as_str()?.parse().ok())
+                            .filter(|n| *n > 0)
+                            .ok_or("Worktree pull_number must be a positive PR number")?;
+                        let repo = source["repository"]
+                            .as_str()
+                            .ok_or("Missing workspace repository")?;
+                        runtime.state.store.claim_resource(
+                            &runtime.run_id,
+                            &format!("github:pr:{}#{number}", repo.to_lowercase()),
+                        )?;
+                        Some(crate::workflow_github::pr_snapshot(
+                            repo,
+                            &crate::workflow_github::pull_request(repo, number).await?,
+                        )?)
+                    } else {
+                        None
+                    };
                     crate::workflow_git::create_worktree(
                         &runtime.state.data_dir,
                         &runtime.run_id,
                         node_id,
-                        &context["nodes"][from]["output"],
+                        source,
+                        pr.as_ref(),
                     )
                     .await?
                 };
@@ -695,19 +724,92 @@ fn execute_node<'a>(
                 }?;
                 Ok(NodeExec::done(result))
             }
-            "agent" => execute_agent_node(runtime, node, context).await,
+            "agent" => execute_agent_node(runtime, node, context, step_id).await,
             "action" => {
                 let params =
                     render_value(node.get("with").unwrap_or(&serde_json::json!({})), context)?;
                 let cwd = crate::workflow_git::referenced_cwd(node, context)?;
-                let output = execute_connector_action(
-                    &runtime.state.data_dir,
-                    node["connector"].as_str().unwrap_or(""),
-                    node["action"].as_str().unwrap_or(""),
-                    &params,
-                    cwd.as_deref(),
-                )
-                .await?;
+                let binding = worktree_binding(runtime, node, context);
+                let _lock = if let Some(binding) = binding {
+                    let cwd = crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+                    Some(crate::workflow_git::lock_worktree(&cwd).await)
+                } else {
+                    None
+                };
+                if let Some(binding) = binding {
+                    crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+                }
+                let connector = node["connector"].as_str().unwrap_or("");
+                let action = node["action"].as_str().unwrap_or("");
+                if let Some(binding) = binding {
+                    if connector == "github"
+                        && matches!(action, "pull_request.get" | "pull_request.create")
+                    {
+                        if params["repo"] != binding["repository"] {
+                            return Err(
+                                "PR action repository does not match the bound worktree".into()
+                            );
+                        }
+                        if action == "pull_request.create"
+                            && (params["head"] != binding["push_branch"]
+                                || params["base"] != binding["base_branch"])
+                        {
+                            return Err(
+                                "PR creation branches do not match the bound worktree".into()
+                            );
+                        }
+                    }
+                }
+                let output = if connector == "git" && action == "publish" {
+                    crate::workflow_git::publish(
+                        cwd.as_deref().ok_or("Publish requires workspace_from")?,
+                        &params,
+                        binding.ok_or("Publish requires a worktree bound to this run")?,
+                    )
+                    .await?
+                } else {
+                    execute_connector_action(
+                        &runtime.state.data_dir,
+                        connector,
+                        action,
+                        &params,
+                        cwd.as_deref(),
+                    )
+                    .await?
+                };
+                if let Some(binding) = binding {
+                    crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+                    if connector == "github"
+                        && matches!(action, "pull_request.get" | "pull_request.create")
+                    {
+                        let repo = binding["repository"]
+                            .as_str()
+                            .ok_or("Missing worktree repository")?;
+                        if params["repo"].as_str() != Some(repo) {
+                            return Err(
+                                "PR action repository does not match the bound worktree".into()
+                            );
+                        }
+                        let snapshot = if action == "pull_request.get" {
+                            output.clone()
+                        } else {
+                            crate::workflow_github::pr_snapshot(
+                                repo,
+                                &crate::workflow_github::pull_request(
+                                    repo,
+                                    output["number"].as_u64().ok_or("Missing PR number")?,
+                                )
+                                .await?,
+                            )?
+                        };
+                        crate::workflow_git::verify_pr_binding(binding, &snapshot).await?;
+                        let number = snapshot["number"].as_u64().ok_or("Missing PR number")?;
+                        runtime.state.store.claim_resource(
+                            &runtime.run_id,
+                            &format!("github:pr:{}#{number}", repo.to_lowercase()),
+                        )?;
+                    }
+                }
                 Ok(NodeExec::done(output))
             }
             "gate" if nested => Err(
@@ -758,38 +860,234 @@ fn execute_node<'a>(
     .boxed()
 }
 
+fn worktree_binding<'a>(
+    runtime: &WorkflowRuntime,
+    node: &serde_json::Value,
+    context: &'a serde_json::Value,
+) -> Option<&'a serde_json::Value> {
+    let from = node["workspace_from"].as_str()?;
+    (runtime.node_map.get(from)?["type"] == "worktree").then(|| &context["nodes"][from]["output"])
+}
+
 async fn execute_agent_node(
     runtime: &WorkflowRuntime,
     node: &serde_json::Value,
     context: &serde_json::Value,
+    step_id: i64,
 ) -> Result<NodeExec, String> {
     let prompt = render_template(node["prompt"].as_str().unwrap_or(""), context)?;
     let engine = node["provider"].as_str().unwrap_or("codex");
     let computer_use = node["computer_use"].as_str().unwrap_or("none");
+    // The app has one shared desktop container. Separate Git worktrees do not
+    // isolate its pointer/browser state, so workflow CUA steps must take turns.
+    let _desktop = if computer_use != "none" {
+        let path = runtime.state.data_dir.join("workflow-desktop.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| e.to_string())?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    runtime.state.store.update_step(
+                        step_id,
+                        "waiting",
+                        Some(&serde_json::json!({
+                            "status":"queued", "reason":"Waiting for the shared workflow desktop"
+                        })),
+                        None,
+                    );
+                    wait_for_agent_capacity(runtime).await?;
+                }
+                Err(error) => return Err(format!("Cannot lock workflow desktop: {error}")),
+            }
+        }
+        Some(file)
+    } else {
+        None
+    };
     let cwd = crate::workflow_git::referenced_cwd(node, context)?
         .unwrap_or_else(|| runtime.state.root_dir.clone());
+    let binding = worktree_binding(runtime, node, context);
+    let _lock = if binding.is_some() {
+        Some(tokio::select! {
+            lock = crate::workflow_git::lock_worktree(&cwd) => lock,
+            error = async {
+                loop {
+                    if let Err(error) = wait_for_agent_capacity(runtime).await {
+                        break error;
+                    }
+                }
+            } => return Err(error),
+        })
+    } else {
+        None
+    };
+    if let Some(binding) = binding {
+        crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+    }
+    let read_only = node["read_only"] == true;
+    let before = if read_only {
+        Some(crate::workflow_git::review_fingerprint(&cwd).await?)
+    } else {
+        None
+    };
     let deadline = Duration::from_secs(
         node["budget"]["max_minutes"]
             .as_u64()
             .unwrap_or(30)
             .saturating_mul(60),
     );
-    let output = tokio::time::timeout(
-        deadline,
-        run_acp_agent_step(
-            &runtime.state.data_dir,
-            engine,
-            &prompt,
-            computer_use != "none",
-            &runtime.state.providers,
-            node["llm_provider"].as_str(),
-            node["model"].as_str(),
-            &cwd,
-        ),
-    )
+    let max_retries = node["budget"]["max_retries"].as_u64().unwrap_or(0);
+    if max_retries > 3 {
+        return Err("Agent budget.max_retries must be between 0 and 3".into());
+    }
+    let output = retry_agent_timeouts(max_retries, |attempt| {
+        let prompt = if attempt == 0 {
+            prompt.clone()
+        } else {
+            format!(
+                "{prompt}\n\nCONTINUATION {attempt}/{max_retries}: Your previous attempt reached its time limit and has been stopped. You are in the SAME worktree on the SAME branch. Inspect git status and git diff first; preserve and complete existing edits. Do not restart research or recreate the worktree. Focus on finishing the requested change and returning the required final result. Downstream workflow nodes run verification before publishing."
+            )
+        };
+        let cwd = &cwd;
+        async move {
+            if runtime.is_cancelled() {
+                return Err("Workflow run cancelled".into());
+            }
+            if let Some(binding) = binding {
+                crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+            }
+            let _slot = acquire_workflow_agent_slot(runtime, node, step_id).await?;
+            if let Some(binding) = binding {
+                crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+            }
+            // Leave time for ACP teardown before the outer run deadline.
+            let remaining = runtime
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .saturating_sub(Duration::from_secs(15));
+            if remaining.is_zero() {
+                return Err("Workflow time budget exhausted; agent changes remain in its worktree".into());
+            }
+            run_acp_agent_step(
+                &runtime.state.data_dir,
+                engine,
+                &prompt,
+                computer_use != "none",
+                &runtime.state.providers,
+                node["llm_provider"].as_str(),
+                node["model"].as_str(),
+                cwd,
+                deadline.min(remaining),
+                async {
+                    loop {
+                        if runtime.is_cancelled() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                },
+            )
+            .await
+        }
+    })
     .await
-    .map_err(|_| "Agent step timed out".to_string())??;
+    .map_err(|error| {
+        if error == crate::acp::AGENT_STEP_TIMEOUT {
+            format!(
+                "Agent step timed out after {} attempt(s) of up to {} minutes; changes retained in {}. Adjust budget.max_minutes or budget.max_retries to continue.",
+                max_retries + 1,
+                deadline.as_secs() / 60,
+                cwd.display()
+            )
+        } else {
+            error
+        }
+    })?;
+    if let Some(binding) = binding {
+        crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
+    }
+    if let Some(before) = before {
+        let after = crate::workflow_git::review_fingerprint(&cwd).await?;
+        if before != after {
+            return Err("Read-only review changed the checkout; refusing to continue".into());
+        }
+    }
     Ok(NodeExec::done(output))
+}
+
+async fn wait_for_agent_capacity(runtime: &WorkflowRuntime) -> Result<(), String> {
+    if runtime.is_cancelled() {
+        return Err("Workflow run cancelled".into());
+    }
+    if std::time::Instant::now() >= runtime.deadline {
+        return Err("Workflow timed out while waiting for an agent slot".into());
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    Ok(())
+}
+
+async fn acquire_workflow_agent_slot(
+    runtime: &WorkflowRuntime,
+    node: &serde_json::Value,
+    step_id: i64,
+) -> Result<crate::workflow_agent_queue::AgentTicket, String> {
+    let ticket = crate::workflow_agent_queue::AgentTicket::enqueue(
+        runtime.state.store.clone(),
+        &runtime.state.data_dir,
+        &runtime.run_id,
+        node["id"].as_str().unwrap_or("agent"),
+    )?;
+    let mut previous = None;
+    loop {
+        if runtime.is_cancelled() {
+            return Err("Workflow run cancelled".into());
+        }
+        let (acquired, position, capacity) = ticket.try_acquire()?;
+        if acquired {
+            runtime.state.store.update_step(
+                step_id,
+                "running",
+                Some(&serde_json::json!({
+                    "status":"running", "agent_limit":capacity
+                })),
+                None,
+            );
+            return Ok(ticket);
+        }
+        if previous != Some((position, capacity)) {
+            runtime.state.store.update_step(
+                step_id,
+                "waiting",
+                Some(&serde_json::json!({
+                    "status":"queued", "reason":"Waiting for a workflow agent slot",
+                    "queue_position":position, "agent_limit":capacity
+                })),
+                None,
+            );
+            previous = Some((position, capacity));
+        }
+        wait_for_agent_capacity(runtime).await?;
+    }
+}
+
+async fn retry_agent_timeouts<T, F, Fut>(max_retries: u64, mut attempt: F) -> Result<T, String>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    for index in 0..=max_retries {
+        match attempt(index).await {
+            Err(error) if error == crate::acp::AGENT_STEP_TIMEOUT && index < max_retries => {}
+            result => return result,
+        }
+    }
+    unreachable!("At least one agent attempt always runs")
 }
 
 async fn execute_wait_node(
@@ -1610,10 +1908,7 @@ async fn execute_connector_action(
         ("github", _) => crate::workflow_github::execute(action, params).await,
         ("linear", _) => crate::workflow_linear::execute(action, params).await,
         ("telegram", _) => crate::workflow_telegram::execute(action, params).await,
-        ("git", "publish") => {
-            crate::workflow_git::publish(cwd.ok_or("Publish requires workspace_from")?, params)
-                .await
-        }
+        ("git", "publish") => Err("Publish must execute through a bound workflow worktree".into()),
         _ => Err(format!(
             "Unsupported connector action: {connector}/{action}"
         )),
@@ -1805,7 +2100,10 @@ fn build_run_summary(
     now: i64,
 ) -> serde_json::Value {
     let last = steps.last();
-    let active = steps.iter().rev().find(|step| step.status == "running");
+    let active = steps
+        .iter()
+        .rev()
+        .find(|step| matches!(step.status.as_str(), "running" | "waiting"));
     let waiting = steps.iter().rev().find(|step| step.status == "waiting");
     let failed = steps.iter().find(|step| step.status == "failed");
     let executed: Vec<&crate::store::StepRecord> = steps
@@ -1998,8 +2296,9 @@ pub async fn monitor(
 pub async fn monitor_stream(
     State(state): State<Arc<AppState>>,
     Query(query): Query<MonitorQuery>,
-) -> axum::response::sse::Sse<impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>>
-{
+) -> axum::response::sse::Sse<
+    impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+> {
     use axum::response::sse::{Event, KeepAlive, Sse};
     use futures_util::stream;
 
@@ -2008,16 +2307,19 @@ pub async fn monitor_stream(
         .and_then(|raw| raw.parse::<u64>().ok())
         .unwrap_or(1_000)
         .clamp(250, 10_000);
-    let stream = stream::unfold((state, query, interval), |(state, query, interval)| async move {
-        let snapshot = monitor_snapshot(&state, &query);
-        let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
-        let event = Event::default().event("snapshot").data(payload);
-        tokio::time::sleep(Duration::from_millis(interval)).await;
-        Some((
-            Ok::<_, std::convert::Infallible>(event),
-            (state, query, interval),
-        ))
-    });
+    let stream = stream::unfold(
+        (state, query, interval),
+        |(state, query, interval)| async move {
+            let snapshot = monitor_snapshot(&state, &query);
+            let payload = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
+            let event = Event::default().event("snapshot").data(payload);
+            tokio::time::sleep(Duration::from_millis(interval)).await;
+            Some((
+                Ok::<_, std::convert::Infallible>(event),
+                (state, query, interval),
+            ))
+        },
+    );
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
@@ -2156,6 +2458,60 @@ pub async fn resolve_gate(
 mod workflow_runtime_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn timed_out_agent_continues_with_its_partial_changes() {
+        let root = std::env::temp_dir().join(format!("zc-agent-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let checkpoint = root.join("change.txt");
+        let result = retry_agent_timeouts(1, |index| {
+            let checkpoint = checkpoint.clone();
+            async move {
+                if index == 0 {
+                    std::fs::write(&checkpoint, "partial fix").unwrap();
+                    Err(crate::acp::AGENT_STEP_TIMEOUT.to_string())
+                } else {
+                    assert_eq!(std::fs::read_to_string(&checkpoint).unwrap(), "partial fix");
+                    std::fs::write(&checkpoint, "completed fix").unwrap();
+                    Ok("finished")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "finished");
+        assert_eq!(
+            std::fs::read_to_string(checkpoint).unwrap(),
+            "completed fix"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn agent_retries_are_bounded_and_do_not_retry_cancellation_or_provider_errors() {
+        for (error, expected_calls) in [
+            (crate::acp::AGENT_STEP_TIMEOUT, 2),
+            ("Workflow run cancelled", 1),
+            ("ACP prompt failed: provider rejected model", 1),
+        ] {
+            let mut calls = 0;
+            let result = retry_agent_timeouts::<(), _, _>(1, |_| {
+                calls += 1;
+                std::future::ready(Err(error.to_string()))
+            })
+            .await;
+            assert_eq!(result.unwrap_err(), error);
+            assert_eq!(calls, expected_calls);
+        }
+        let mut calls = 0;
+        assert!(retry_agent_timeouts::<(), _, _>(0, |_| {
+            calls += 1;
+            std::future::ready(Err(crate::acp::AGENT_STEP_TIMEOUT.to_string()))
+        })
+        .await
+        .is_err());
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn condition_routes_false_to_else_instead_of_first_edge() {
         let node = json!({"id":"check","type":"condition"});
