@@ -41,6 +41,26 @@ fn catalog_cache() -> &'static Mutex<HashMap<String, (Instant, serde_json::Value
     CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// AGY's ACP catalogue exposes one `gemini-3.8-flash` model whose reasoning
+/// level travels in `thought_level`, while the Paws catalogue lists each level
+/// as its own model id. Codex takes the ids verbatim, so only AGY folds them.
+fn agy_model_split(model: &str) -> Option<(&'static str, &'static str)> {
+    match model {
+        "gemini-3.8-flash-medium" => Some(("gemini-3.8-flash", "medium")),
+        "gemini-3.8-flash-high" => Some(("gemini-3.8-flash", "high")),
+        _ => None,
+    }
+}
+
+/// The model id an engine actually accepts for a catalogue entry.
+fn engine_model_id<'a>(engine: &str, model: &'a str) -> &'a str {
+    if engine == "agy" {
+        agy_model_split(model).map(|(id, _)| id).unwrap_or(model)
+    } else {
+        model
+    }
+}
+
 fn provider_catalog_payload(
     engine: &str,
     provider: &crate::providers::Provider,
@@ -59,13 +79,19 @@ fn provider_catalog_payload(
         ));
     }
 
+    let mut seen = Vec::new();
     let choices = provider
         .models
         .iter()
-        .map(|model| {
+        .filter_map(|model| {
+            let id = engine_model_id(engine, &model.id);
+            if seen.contains(&id) {
+                return None;
+            }
+            seen.push(id);
             let mut choice = serde_json::json!({
-                "value": model.id,
-                "name": model.name,
+                "value": id,
+                "name": if id == model.id { model.name.as_str() } else { "Gemini 3.8 Flash" },
             });
             if let Some(context) = model.context_window {
                 let description = match model.max_output_tokens {
@@ -78,7 +104,7 @@ fn provider_catalog_payload(
                 };
                 choice["description"] = serde_json::Value::String(description);
             }
-            choice
+            Some(choice)
         })
         .collect::<Vec<_>>();
 
@@ -88,7 +114,7 @@ fn provider_catalog_payload(
         "description": "Model supplied by the app-managed provider catalog",
         "category": "model",
         "type": "select",
-        "currentValue": provider.default_model,
+        "currentValue": engine_model_id(engine, &provider.default_model),
         "options": choices,
     })];
 
@@ -97,25 +123,48 @@ fn provider_catalog_payload(
         .iter()
         .find(|model| model.id == provider.default_model)
         .expect("default model was validated above");
-    if !default.reasoning_levels.is_empty() {
+    // `gemini-3.8-flash` folds its level into the model id, so AGY only learns
+    // the level from `thought_level`; advertise the levels the adapter accepts.
+    let folded_level = if engine == "agy" {
+        agy_model_split(&provider.default_model).map(|(_, level)| level)
+    } else {
+        None
+    };
+    let agy_has_gemini = engine == "agy"
+        && provider
+            .models
+            .iter()
+            .any(|model| agy_model_split(&model.id).is_some());
+
+    if !default.reasoning_levels.is_empty() || agy_has_gemini {
         let effort_id = if engine == "agy" {
             "thought_level"
         } else {
             "reasoning_effort"
         };
-        let preferred = ["high", "medium", "low", "xhigh", "max", "ultra", "none"]
-            .into_iter()
-            .find(|level| default.reasoning_levels.iter().any(|v| v == level))
-            .unwrap_or(&default.reasoning_levels[0]);
+        let preferred = folded_level
+            .or_else(|| {
+                ["high", "medium", "low", "xhigh", "max", "ultra", "none"]
+                    .into_iter()
+                    .find(|level| default.reasoning_levels.iter().any(|v| v == level))
+            })
+            .unwrap_or_else(|| {
+                default
+                    .reasoning_levels
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("medium")
+            });
         let mut levels = [
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ]
         .into_iter()
         .filter(|level| {
-            provider
-                .models
-                .iter()
-                .any(|model| model.reasoning_levels.iter().any(|value| value == *level))
+            (agy_has_gemini && (*level == "medium" || *level == "high"))
+                || provider
+                    .models
+                    .iter()
+                    .any(|model| model.reasoning_levels.iter().any(|value| value == *level))
         })
         .map(str::to_string)
         .collect::<Vec<_>>();
@@ -182,7 +231,16 @@ fn provider_catalog_payload(
         .models
         .iter()
         .flat_map(|model| {
-            if model.reasoning_levels.is_empty() {
+            if let Some((id, level)) = if engine == "agy" {
+                agy_model_split(&model.id)
+            } else {
+                None
+            } {
+                vec![serde_json::json!({
+                    "modelId": format!("{id}[{level}]"),
+                    "name": "Gemini 3.8 Flash",
+                })]
+            } else if model.reasoning_levels.is_empty() {
                 vec![serde_json::json!({
                     "modelId": model.id,
                     "name": model.name,
@@ -851,13 +909,19 @@ pub async fn run_acp_agent_step(
             .to_string();
 
         if let Some(desired) = desired_model {
+            let split = if provider == "agy" {
+                agy_model_split(desired)
+            } else {
+                None
+            };
+            let desired_id = split.map(|(id, _)| id).unwrap_or(desired);
             let models = normalize_models(session_result.get("models"));
             let config_options = normalize_config_options(session_result.get("configOptions"));
             let target = models
                 .iter()
                 .find(|model| {
-                    model.get("modelId").and_then(|v| v.as_str()) == Some(desired)
-                        || model.get("name").and_then(|v| v.as_str()) == Some(desired)
+                    model.get("modelId").and_then(|v| v.as_str()) == Some(desired_id)
+                        || model.get("name").and_then(|v| v.as_str()) == Some(desired_id)
                 })
                 .and_then(|model| model.get("modelId"))
                 .and_then(|v| v.as_str())
@@ -868,12 +932,12 @@ pub async fn run_acp_agent_step(
                         .and_then(|option| option["options"].as_array())
                         .and_then(|options| {
                             options.iter().find(|option| {
-                                option["value"] == desired || option["name"] == desired
+                                option["value"] == desired_id || option["name"] == desired_id
                             })
                         })
                         .and_then(|option| option["value"].as_str())
                 })
-                .unwrap_or(desired);
+                .unwrap_or(desired_id);
             client
                 .call_within(
                     "session/set_config_option",
@@ -886,6 +950,22 @@ pub async fn run_acp_agent_step(
                 )
                 .await
                 .map_err(|err| format!("{provider} did not accept model {desired}: {err}"))?;
+            if let Some((_, level)) = split {
+                client
+                    .call_within(
+                        "session/set_config_option",
+                        serde_json::json!({
+                            "sessionId": session_id,
+                            "configId": "thought_level",
+                            "value": level,
+                        }),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|err| {
+                        format!("{provider} did not accept thought level {level}: {err}")
+                    })?;
+            }
         }
 
         let prompt_result = client
@@ -2051,9 +2131,25 @@ impl ManagedAcpSession {
                 continue;
             }
 
+            // AGY names one model per level; the level then goes to
+            // `thought_level`. A saved config from before that split still
+            // carries the Paws id, so fold it here as well.
+            let split = if self.provider == "agy" && actual_id == "model" {
+                agy_model_split(value_str)
+            } else {
+                None
+            };
+            let model_value = split.map(|(id, _)| id).unwrap_or(value_str);
+
             // `config_map` only ever records a value after the adapter accepted
             // it, so an unchanged value is already live in the process.
-            let applied = self.config_map.lock().unwrap().get(actual_id) == Some(value);
+            let applied = self
+                .config_map
+                .lock()
+                .unwrap()
+                .get(actual_id)
+                .and_then(|v| v.as_str())
+                == Some(model_value);
             if applied {
                 continue;
             }
@@ -2063,7 +2159,7 @@ impl ManagedAcpSession {
                     serde_json::json!({
                         "sessionId": self.session_id,
                         "configId": actual_id,
-                        "value": value_str,
+                        "value": model_value,
                     }),
                     Duration::from_secs(10),
                 )
@@ -2074,13 +2170,45 @@ impl ManagedAcpSession {
                     if !next_options.is_empty() {
                         *self.config_options.lock().unwrap() = next_options;
                     }
-                    self.remember_config(actual_id, value);
+                    self.remember_config(actual_id, &serde_json::json!(model_value));
                     if actual_id != config_id {
                         self.remember_config(config_id, value);
                     }
+                    // The catalogue level is the reason the id was folded; apply
+                    // it unless the caller sends its own thought level.
+                    let explicit_level = config.get("thought_level").is_some()
+                        || config.get("reasoning_effort").is_some();
+                    if let Some((_, level)) = split.filter(|_| !explicit_level) {
+                        match client
+                            .call_within(
+                                "session/set_config_option",
+                                serde_json::json!({
+                                    "sessionId": self.session_id,
+                                    "configId": "thought_level",
+                                    "value": level,
+                                }),
+                                Duration::from_secs(10),
+                            )
+                            .await
+                        {
+                            Ok(res) => {
+                                let next = normalize_config_options(res.get("configOptions"));
+                                if !next.is_empty() {
+                                    *self.config_options.lock().unwrap() = next;
+                                }
+                                self.remember_config(
+                                    "thought_level",
+                                    &serde_json::json!(level),
+                                );
+                            }
+                            Err(err) => eprintln!(
+                                "[zero-code-rust] set_config_option thought_level={level} failed: {err}"
+                            ),
+                        }
+                    }
                 }
                 Err(err) => eprintln!(
-                    "[zero-code-rust] set_config_option {actual_id}={value_str} failed: {err}"
+                    "[zero-code-rust] set_config_option {actual_id}={model_value} failed: {err}"
                 ),
             }
         }
@@ -3043,6 +3171,16 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         .to_string();
                     let value = msg.get("value").cloned().unwrap_or(serde_json::Value::Null);
                     if !config_id.is_empty() && !config_id.starts_with("__") && !value.is_null() {
+                        // AGY names one model per level; Codex takes the id as is.
+                        let split = match value.as_str() {
+                            Some(model) if sess.provider == "agy" && config_id == "model" => {
+                                agy_model_split(model)
+                            }
+                            _ => None,
+                        };
+                        let actual_value = split
+                            .map(|(id, _)| serde_json::json!(id))
+                            .unwrap_or_else(|| value.clone());
                         if let Ok(client) = sess.client().await {
                             if let Ok(res) = client
                                 .call(
@@ -3050,7 +3188,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                     serde_json::json!({
                                         "sessionId": sess.session_id,
                                         "configId": config_id,
-                                        "value": value,
+                                        "value": actual_value,
                                     }),
                                 )
                                 .await
@@ -3060,7 +3198,24 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 if !config_options.is_empty() {
                                     *sess.config_options.lock().unwrap() = config_options;
                                 }
-                                sess.remember_config(&config_id, &value);
+                                sess.remember_config(&config_id, &actual_value);
+                                if let Some((_, level)) = split {
+                                    let level_value = serde_json::json!(level);
+                                    if client
+                                        .call(
+                                            "session/set_config_option",
+                                            serde_json::json!({
+                                                "sessionId": sess.session_id,
+                                                "configId": "thought_level",
+                                                "value": level_value,
+                                            }),
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        sess.remember_config("thought_level", &level_value);
+                                    }
+                                }
                                 sess.broadcast(&serde_json::json!({
                                     "type": "config",
                                     "configOptions": sess.advertised_config(),
@@ -3381,6 +3536,75 @@ mod tests {
         );
         // An adapter that advertises no choices cannot be checked.
         assert_eq!(super::unknown_model(&model_option("anything", &[])), None);
+    }
+
+    #[test]
+    fn agy_folds_gemini_levels_into_thought_level_and_codex_keeps_them() {
+        let provider = crate::providers::Provider {
+            id: "paws".into(),
+            name: "Paws".into(),
+            base_url: "https://llm.example/v1".into(),
+            catalog_url: None,
+            api_key: String::new(),
+            env_key: String::new(),
+            default_model: "gemini-3.8-flash-medium".into(),
+            models: vec![
+                crate::providers::Model {
+                    id: "gemini-3.8-flash-medium".into(),
+                    name: "Gemini 3.8 Flash (Medium)".into(),
+                    context_window: Some(1_048_576),
+                    max_output_tokens: Some(65_536),
+                    reasoning_levels: vec![],
+                    supports_images: true,
+                },
+                crate::providers::Model {
+                    id: "gemini-3.8-flash-high".into(),
+                    name: "Gemini 3.8 Flash (High)".into(),
+                    context_window: Some(1_048_576),
+                    max_output_tokens: Some(65_536),
+                    reasoning_levels: vec![],
+                    supports_images: true,
+                },
+            ],
+            catalog: serde_json::Value::Null,
+        };
+
+        // AGY advertises the folded id plus a thought_level it can act on.
+        let agy = provider_catalog_payload("agy", &provider).unwrap();
+        let options = agy["configOptions"].as_array().unwrap();
+        let model = options.iter().find(|o| o["id"] == "model").unwrap();
+        assert_eq!(model["currentValue"], "gemini-3.8-flash");
+        let choices = model["options"].as_array().unwrap();
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0]["value"], "gemini-3.8-flash");
+        let thought = options.iter().find(|o| o["id"] == "thought_level").unwrap();
+        assert_eq!(thought["currentValue"], "medium");
+        let levels = thought["options"].as_array().unwrap();
+        assert!(levels.iter().any(|c| c["value"] == "medium"));
+        assert!(levels.iter().any(|c| c["value"] == "high"));
+        let models = agy["models"].as_array().unwrap();
+        assert!(models
+            .iter()
+            .any(|m| m["modelId"] == "gemini-3.8-flash[medium]"));
+        assert!(models
+            .iter()
+            .any(|m| m["modelId"] == "gemini-3.8-flash[high]"));
+
+        // Codex takes the catalogue ids verbatim.
+        let codex = provider_catalog_payload("codex", &provider).unwrap();
+        let options = codex["configOptions"].as_array().unwrap();
+        let model = options.iter().find(|o| o["id"] == "model").unwrap();
+        assert_eq!(model["currentValue"], "gemini-3.8-flash-medium");
+        let choices = model["options"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(choices
+            .iter()
+            .any(|c| c["value"] == "gemini-3.8-flash-medium"));
+        assert!(choices
+            .iter()
+            .any(|c| c["value"] == "gemini-3.8-flash-high"));
+        assert!(!choices.iter().any(|c| c["value"] == "gemini-3.8-flash"));
+        assert!(options.iter().all(|o| o["id"] != "thought_level"));
     }
 
     #[test]

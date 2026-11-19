@@ -72,8 +72,16 @@ export function providerEngineEnv(
   if (!/^[a-zA-Z0-9_-]+$/.test(provider.id))
     throw new Error("Invalid provider ID");
   const selected = model || provider.default_model;
-  if (!provider.models.some((m) => m.id === selected))
+  // AGY serves every Gemini Flash level from one `gemini-3.8-flash` model and
+  // takes the level from `thought_level`; the catalogue names it in the id.
+  const alias = engine === "agy" && selected === "gemini-3.8-flash";
+  const concrete = alias
+    ? provider.models.find((m) => m.id.startsWith("gemini-3.8-flash"))
+    : undefined;
+  if (!alias && !provider.models.some((m) => m.id === selected))
     throw new Error(`Model ${selected} is absent from provider catalog`);
+  // A tier must name a concrete catalogue entry, never the folded alias.
+  const selectedModel = concrete?.id ?? selected;
   const key = providerKey(provider);
   const dir = path.join(providerDataDir(), "provider-runtime", provider.id);
   if (engine === "agy") {
@@ -94,17 +102,35 @@ export function providerEngineEnv(
         supportsImages: m.supports_images,
       };
     });
+    // The adapter resolves `gemini-3.8-flash` itself, but it needs the token
+    // limits it is not allowed to guess.
+    if (concrete) {
+      const context = concrete.context_window ?? 1048576;
+      const output = concrete.max_output_tokens ?? 65536;
+      models.push({
+        modelId: "gemini-3.8-flash",
+        displayName: "Gemini 3.8 Flash",
+        maxTokens: context,
+        maxOutputTokens: Math.min(output, Math.floor(context / 4)),
+        supportsThinking: true,
+        supportsImages: concrete.supports_images,
+      });
+    }
     const file = path.join(dir, "admin_settings.json");
     privateWrite(file, JSON.stringify({ models: { list: models } }));
+
+    const gatewayModels = provider.models.map((m) => m.id);
+    if (alias) gatewayModels.push("gemini-3.8-flash");
+
     return {
       ANTIGRAVITY_ADMIN_SETTINGS_PATH: file,
       AGY_LLM_GATEWAY_URL: provider.base_url.replace(/\/v1\/?$/, ""),
       AGY_LLM_GATEWAY_WIRE_PROTOCOL: "openai",
       AGY_LLM_GATEWAY_API_KEY: key,
-      AGY_LLM_GATEWAY_MODELS: provider.models.map((m) => m.id).join(","),
-      AGY_LLM_GATEWAY_TIER_PRO: selected,
-      AGY_LLM_GATEWAY_TIER_FLASH: selected,
-      AGY_LLM_GATEWAY_TIER_FLASH_LITE: selected,
+      AGY_LLM_GATEWAY_MODELS: gatewayModels.join(","),
+      AGY_LLM_GATEWAY_TIER_PRO: selectedModel,
+      AGY_LLM_GATEWAY_TIER_FLASH: selectedModel,
+      AGY_LLM_GATEWAY_TIER_FLASH_LITE: selectedModel,
     };
   }
   const home = path.join(dir, "codex");

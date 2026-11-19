@@ -17,6 +17,7 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { useProviders } from "#/api/providers";
+import { engineModel } from "#/workflow/core/engine-model";
 import type { WorkspaceSummary } from "#/api/workspaces";
 import { useChatStore } from "#/stores/chat-store";
 import { useShellStore } from "#/stores/shell-store";
@@ -166,25 +167,39 @@ export function AgentChatPanel({
   const llmProvider = llmProviders.providers.find(
     (candidate) => candidate.id === llmProviderId,
   );
-  const providerModel = llmProvider?.models.find(
-    (model) => model.id === modelValue,
-  );
+  const isAgy = provider === "agy";
+  const pickerId = (model: string) =>
+    isAgy ? engineModel("agy", model).model : model;
   // Engine catalogues are intentionally excluded from the chat picker. Codex
   // and AGY execute the turn, but the app-owned provider is the only model
-  // source the user can select here.
-  const combinedModels = llmProvider
-    ? llmProvider.models.map((model) => ({
-        value: model.id,
-        name: model.name,
+  // source the user can select here. AGY takes the Gemini level from
+  // `thought_level`, so its catalogue variants collapse into one entry.
+  const seen = new Set<string>();
+  const combinedModels = (llmProvider?.models ?? []).flatMap((model) => {
+    const value = pickerId(model.id);
+    if (seen.has(value)) return [];
+    seen.add(value);
+    return [
+      {
+        value,
+        name: value === model.id ? model.name : "Gemini 3.8 Flash",
         description:
+          modelOption?.options.find((option) => option.value === value)
+            ?.description ??
           modelOption?.options.find((option) => option.value === model.id)
-            ?.description ?? undefined,
-      }))
-    : [];
-  const combinedSelection = modelValue;
-  const combinedLabel = providerModel
-    ? `${llmProvider?.name ?? "App"} · ${providerModel.name}`
-    : "No app model";
+            ?.description ??
+          undefined,
+      },
+    ];
+  });
+  const combinedSelection = pickerId(modelValue);
+  const selectedModel = combinedModels.find(
+    (model) => model.value === combinedSelection,
+  );
+  const combinedLabel =
+    llmProvider && selectedModel
+      ? `${llmProvider.name} · ${selectedModel.name}`
+      : "No app model";
 
   const updatePinned = useCallback(() => {
     const node = scrollRef.current;

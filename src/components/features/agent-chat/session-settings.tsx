@@ -5,6 +5,7 @@ import type {
   AgentModelOption,
 } from "#/workflow/core/agent-protocol";
 import { cn } from "#/utils/utils";
+import { engineModel } from "#/workflow/core/engine-model";
 
 export interface SessionSettingsProps {
   /** Settings the agent advertised for this session. */
@@ -20,7 +21,6 @@ export interface SessionSettingsProps {
   modelChoices?: { value: string; name: string; description?: string }[];
   modelSelection?: string;
   modelLabel?: string;
-  onSelectModel?: (value: string) => string | undefined;
   onChange: (configId: string, value: string) => void;
   /** Forget a value the new model no longer supports. */
   onClear: (configId: string) => void;
@@ -141,7 +141,6 @@ export function SessionSettings({
   modelChoices,
   modelSelection,
   modelLabel,
-  onSelectModel,
   onChange,
   onClear,
 }: SessionSettingsProps) {
@@ -242,9 +241,15 @@ export function SessionSettings({
   }, [open]);
 
   const pick = (value: string) => {
-    const modelValue = onSelectModel ? onSelectModel(value) : value;
+    const folded = engineModel(provider ?? "", value);
+    const modelValue = folded.model;
     if (!modelValue || !modelOption) return;
     onChange(modelOption.id, modelValue);
+    if (folded.level) {
+      // AGY reads the level from the model id, so carry it to its own option.
+      onChange(effortId, folded.level);
+      return;
+    }
     const next = catalog.length > 0 ? effortsFor(catalog, modelValue) : [];
     if (catalog.length === 0) return;
     if (next.length === 0) {

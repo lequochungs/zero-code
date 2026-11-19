@@ -564,6 +564,15 @@ or via `INITIAL_AGENT_MODE`:
 
 Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the server launches `agy acp --dangerously-skip-permissions` over stdio (`WORKFLOW_ACP_AGY_CMD`). This is AGY's Turbo-equivalent behavior: tool calls run without approval prompts. The flag is also appended to custom AGY commands. Codex defaults to `agent-full-access`. These defaults take effect when an engine starts; restart the backend to replace an already-running engine.
 
+#### Model ids per engine
+
+The app catalogue names each Gemini Flash reasoning level as its own model
+(`gemini-3.8-flash-medium`, `gemini-3.8-flash-high`). AGY exposes a single
+`gemini-3.8-flash` model and takes the level from `thought_level`, so selecting
+AGY folds the id to `gemini-3.8-flash` and sends the level separately; the
+model picker shows one entry with a Reasoning chip. Codex has no such option,
+so it receives the catalogue id verbatim.
+
 #### 1. Environment Variables (`.env`)
 
 Configure the connection to your custom LLM gateway:
