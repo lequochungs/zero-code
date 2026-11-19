@@ -1,4 +1,43 @@
 use serde_json::{json, Value};
+use tokio::process::Command;
+
+async fn token_from_gh(mut command: Command) -> Result<String, String> {
+    command.kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| "GitHub CLI authentication timed out".to_string())?
+        .map_err(|_| {
+            "GitHub authentication unavailable: install gh and run gh auth login as the backend user, or set GITHUB_TOKEN/GH_TOKEN".to_string()
+        })?;
+    // Never include stdout/stderr here: either may contain credentials.
+    if !output.status.success() {
+        return Err(
+            "GitHub authentication unavailable: run gh auth login as the backend user, or set GITHUB_TOKEN/GH_TOKEN".into(),
+        );
+    }
+    let token = String::from_utf8(output.stdout)
+        .map_err(|_| "GitHub CLI returned an invalid authentication token".to_string())?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("GitHub CLI returned no token; run gh auth login as the backend user".into());
+    }
+    Ok(token.to_string())
+}
+
+async fn auth_token() -> Result<String, String> {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(token) = std::env::var(key) {
+            if !token.trim().is_empty() {
+                return Ok(token.trim().to_string());
+            }
+        }
+    }
+    let mut command = Command::new("gh");
+    command.args(["auth", "token", "--hostname", "github.com"]);
+    // Empty overrides must not hide the CLI's saved login.
+    command.env_remove("GITHUB_TOKEN").env_remove("GH_TOKEN");
+    token_from_gh(command).await
+}
 
 fn repo_param(params: &Value) -> Result<&str, String> {
     let repo = params["repo"]
@@ -31,9 +70,7 @@ pub(crate) async fn request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, String> {
-    let token = std::env::var("GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GH_TOKEN"))
-        .map_err(|_| "Set GITHUB_TOKEN or GH_TOKEN on the backend for GitHub actions")?;
+    let token = auth_token().await?;
     let base = std::env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -224,5 +261,48 @@ pub async fn execute(action: &str, params: &Value) -> Result<Value, String> {
             Ok(json!({"merged":merged["merged"],"sha":merged["sha"],"message":merged["message"]}))
         }
         _ => Err(format!("Unsupported GitHub action: {action}")),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cli_token_accepts_a_saved_login() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '  saved-test-token\\n'"]);
+        assert_eq!(token_from_gh(command).await.unwrap(), "saved-test-token");
+    }
+
+    #[tokio::test]
+    async fn cli_auth_failure_does_not_expose_command_output() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'secret-stdout'; printf 'secret-stderr' >&2; exit 1",
+        ]);
+        let error = token_from_gh(command).await.unwrap_err();
+        assert!(error.contains("gh auth login"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn cli_auth_rejects_an_empty_token() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '\\n'"]);
+        assert!(token_from_gh(command)
+            .await
+            .unwrap_err()
+            .contains("no token"));
+    }
+
+    #[tokio::test]
+    async fn missing_cli_explains_how_to_authenticate() {
+        let command = Command::new("/nonexistent/zero-code-test-gh");
+        assert!(token_from_gh(command)
+            .await
+            .unwrap_err()
+            .contains("install gh"));
     }
 }

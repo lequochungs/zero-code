@@ -63,11 +63,6 @@ async fn poll_github_workflow(
     event_type: &str,
     with_params: &Value,
 ) -> Result<(), String> {
-    let has_token = std::env::var("GITHUB_TOKEN").is_ok() || std::env::var("GH_TOKEN").is_ok();
-    if !has_token {
-        return Ok(());
-    }
-
     let Some(repo) = with_params["repo"].as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
         return Ok(());
     };

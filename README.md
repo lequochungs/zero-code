@@ -282,9 +282,12 @@ retained for inspection after both successful and failed runs.
 The Rust GitHub actions implemented for this flow are `issue.get` (reads the full
 issue and checks existing PR markers), `git/publish` (commits and pushes the
 managed worktree branch), and `pull_request.create` (creates a draft PR in the
-template). Set `GITHUB_TOKEN` or `GH_TOKEN` on the backend, with access
-to the target repository, and configure Git push authentication and author
-identity. `GITHUB_API_URL` defaults to `https://api.github.com` and can point to a
+template). GitHub polling and actions use the backend user's saved GitHub CLI
+login (`gh auth login`); `gh` must be on the backend's PATH. No additional token
+entry is needed. Set `GITHUB_TOKEN` or `GH_TOKEN` to override that login.
+The account needs access to the target repository. Configure Git push
+authentication and author identity separately.
+`GITHUB_API_URL` defaults to `https://api.github.com` and can point to a
 local fixture for testing. Git credentials and API credentials are separate.
 The `git/publish` action commits changes in the referenced managed worktree and
 pushes without force. No changes, Git errors, and API failures fail the run.
@@ -295,8 +298,11 @@ so repeat runs skip existing open, closed, or merged PRs. Failed checks return
 to the agent with their output, with at most two retries. Test progress and step
 outputs can be reopened after a page reload. Template imports receive unique IDs.
 
-This template starts through a manual run/API call. A live GitHub webhook receiver
-is a separate integration; the trigger label alone does not subscribe to GitHub.
+The backend polls configured GitHub issue triggers every 60 seconds by default
+(`ZC_POLL_INTERVAL_SECS`). Set Trigger repository to `owner/repo`. The first poll
+records a starting cursor; only subsequent events start runs. To process an
+already labeled issue, use a manual run/API call or remove and reapply the label
+after the first poll. A live GitHub webhook receiver is a separate integration.
 The Rust backend implements Code, Loop, Parallel, and Subflow execution. It fails
 unsupported connector actions instead of returning a fake success.
 
@@ -400,7 +406,7 @@ All configuration is handled through environment variables:
 | `ZC_CUA_VIEWER_BASE_URL`      | unset                                         | External URL for noVNC viewer when deployed behind proxy      |
 | `ZC_CUA_VIEWER_WS_PATH`       | `cua-vnc/websockify`                          | WebSocket path for noVNC websockify traffic                   |
 | `OPENAI_API_KEY`              | unset                                         | Optional credential reference configured in Providers  |
-| `GITHUB_TOKEN`                | unset                                         | GitHub personal access token (`GH_TOKEN` also supported)      |
+| `GITHUB_TOKEN`                | saved `gh auth login`                         | Optional GitHub token override (`GH_TOKEN` also supported)    |
 | `LINEAR_API_KEY`              | unset                                         | Linear API key for issue management                           |
 | `TELEGRAM_BOT_TOKEN`          | unset                                         | Telegram bot token for notifications and gate callbacks       |
 | `TELEGRAM_CHAT_ID`            | unset                                         | Default chat ID for Telegram notifications                    |
