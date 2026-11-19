@@ -107,6 +107,25 @@ export async function deleteWorkflow(id: string): Promise<boolean> {
   return data.success;
 }
 
+export async function setWorkflowEnabled(
+  id: string,
+  enabled: boolean,
+): Promise<{ enabled: boolean }> {
+  const res = await fetch(
+    `${API_BASE}/api/workflows/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    },
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || "Failed to change workflow status");
+  }
+  return (await res.json()) as { enabled: boolean };
+}
+
 export async function fetchWorkflowVersions(
   id: string,
 ): Promise<WorkflowVersionItem[]> {

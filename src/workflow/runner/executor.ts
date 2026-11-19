@@ -41,6 +41,9 @@ export class WorkflowExecutor {
     if (workflow.item?.key) {
       const triggerContext = { trigger: { data: triggerPayload } };
       itemKey = await renderTemplate(workflow.item.key, triggerContext);
+      if (!this.store.getWorkflow(workflowId)?.enabled) {
+        throw new Error(`Workflow "${workflowId}" is disabled or missing`);
+      }
     }
 
     // Handle concurrency policy

@@ -282,7 +282,9 @@ async fn main() {
         )
         .route(
             "/api/workflows/{id}",
-            get(executor::get_workflow).delete(executor::delete_workflow),
+            get(executor::get_workflow)
+                .patch(executor::set_workflow_enabled)
+                .delete(executor::delete_workflow),
         )
         .route(
             "/api/workflows/{id}/versions",

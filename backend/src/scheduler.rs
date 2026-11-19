@@ -26,6 +26,9 @@ async fn poll_all_workflows(state: &Arc<AppState>) -> Result<(), String> {
         let Some(full_wf) = state.store.get_workflow(&wf.id) else {
             continue;
         };
+        if full_wf["enabled"].as_bool() != Some(true) {
+            continue;
+        }
         let Some(nodes) = full_wf["workflow"]["nodes"].as_array() else {
             continue;
         };

@@ -267,6 +267,16 @@ impl WorkflowStore {
         comment: Option<&str>,
         created_by: Option<&str>,
     ) -> Result<(String, i64), String> {
+        self.save_workflow_definition(toml_content, comment, created_by, false)
+    }
+
+    fn save_workflow_definition(
+        &self,
+        toml_content: &str,
+        comment: Option<&str>,
+        created_by: Option<&str>,
+        preserve_enabled: bool,
+    ) -> Result<(String, i64), String> {
         let wf = parse_workflow_toml(toml_content)?;
         let id = wf
             .get("id")
@@ -281,63 +291,98 @@ impl WorkflowStore {
         let enabled = wf.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
         let now = now_ms();
 
-        let conn = self.conn.lock().unwrap();
-        let exists: Option<String> = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let existing: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM workflows WHERE id = ?1",
+                "SELECT version, toml_content FROM workflow_versions
+                 WHERE workflow_id = ?1 ORDER BY version DESC LIMIT 1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let next_ver = if let Some((version, latest_toml)) = existing {
+            if latest_toml.trim() == toml_content.trim() {
+                return Ok((id, version));
+            }
+            // Changing the TOML flag explicitly is still supported. Ordinary
+            // edits and rollbacks preserve the runtime toggle.
+            if !preserve_enabled
+                && parse_workflow_toml(&latest_toml)?["enabled"].as_bool() != Some(enabled)
+            {
+                Self::update_workflow_enabled(&tx, &id, enabled)?;
+            }
+            tx.execute(
+                "UPDATE workflows SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![name, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+            version + 1
+        } else {
+            tx.execute(
+                "INSERT INTO workflows (id, name, enabled, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, updated_at = excluded.updated_at",
+                params![id, name, enabled, now],
+            )
+            .map_err(|e| e.to_string())?;
+            1
+        };
+
+        tx.execute(
+            "INSERT INTO workflow_versions (workflow_id, version, toml_content, comment, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, next_ver, toml_content, comment, now, created_by],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        Ok((id, next_ver))
+    }
+
+    pub fn set_workflow_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let found = Self::update_workflow_enabled(&tx, id, enabled)?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(found)
+    }
+
+    fn update_workflow_enabled(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        let previous: Option<bool> = tx
+            .query_row(
+                "SELECT enabled FROM workflows WHERE id = ?1",
                 params![id],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-
-        if exists.is_none() {
-            conn.execute(
-                "INSERT INTO workflows (id, name, enabled, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, name, if enabled { 1 } else { 0 }, now, now],
+        let Some(previous) = previous else {
+            return Ok(false);
+        };
+        if previous != enabled {
+            tx.execute(
+                "UPDATE workflows SET enabled = ?1 WHERE id = ?2",
+                params![enabled, id],
             )
             .map_err(|e| e.to_string())?;
-        } else {
-            conn.execute(
-                "UPDATE workflows SET name = ?1, enabled = ?2, updated_at = ?3 WHERE id = ?4",
-                params![name, if enabled { 1 } else { 0 }, now, id],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        let current_max: i64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(version), 0) FROM workflow_versions WHERE workflow_id = ?1",
+            // Re-baseline GitHub on resume so events from the pause aren't replayed.
+            tx.execute(
+                "DELETE FROM workflow_poll_state WHERE workflow_id = ?1 AND connector = 'github'",
                 params![id],
-                |row| row.get(0),
             )
-            .unwrap_or(0);
-
-        if current_max > 0 {
-            let latest_toml: Option<String> = conn
-                .query_row(
-                    "SELECT toml_content FROM workflow_versions WHERE workflow_id = ?1 AND version = ?2",
-                    params![id, current_max],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|e| e.to_string())?;
-
-            if let Some(existing_toml) = latest_toml {
-                if existing_toml.trim() == toml_content.trim() {
-                    return Ok((id, current_max));
-                }
-            }
+            .map_err(|e| e.to_string())?;
         }
-
-        let next_ver = current_max + 1;
-        conn.execute(
-            "INSERT INTO workflow_versions (workflow_id, version, toml_content, comment, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![id, next_ver, toml_content, comment, now, created_by],
-        )
-        .map_err(|e| e.to_string())?;
-
-        Ok((id, next_ver))
+        Ok(true)
     }
 
     pub fn get_workflow(&self, id: &str) -> Option<serde_json::Value> {
@@ -475,10 +520,11 @@ impl WorkflowStore {
             ));
         };
         let fallback_comment = format!("Rollback to v{target_version}");
-        self.save_workflow(
+        self.save_workflow_definition(
             &toml,
             Some(comment.unwrap_or(&fallback_comment)),
             Some("rollback"),
+            true,
         )
     }
 
@@ -515,11 +561,24 @@ impl WorkflowStore {
         by: &str,
         payload: &serde_json::Value,
         item_key: Option<&str>,
+        require_enabled: bool,
     ) -> Result<String, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
+        if require_enabled {
+            let enabled: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflows WHERE id = ?1 AND enabled = 1)",
+                    params![workflow_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !enabled {
+                return Err(format!("Workflow \"{workflow_id}\" is disabled or missing"));
+            }
+        }
         if let Some(key) = item_key {
             let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE item_key=?1 AND status IN ('running','waiting'))",params![key], |r| r.get(0)).map_err(|e| e.to_string())?;
             if exists {
@@ -1182,7 +1241,9 @@ impl WorkflowStore {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO workflow_poll_state (workflow_id, connector, last_cursor, last_polled_at)
-             VALUES (?1, ?2, ?3, ?4)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (
+                 SELECT 1 FROM workflows WHERE id = ?1 AND enabled = 1
+             )
              ON CONFLICT(workflow_id) DO UPDATE SET
                 connector = excluded.connector,
                 last_cursor = excluded.last_cursor,
@@ -1327,10 +1388,10 @@ mod workflow_claim_tests {
             .unwrap();
         let payload = serde_json::json!({});
         let id = store
-            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"), true)
             .unwrap();
         assert!(store
-            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"), true)
             .is_err());
         store
             .save_workflow(
@@ -1340,15 +1401,15 @@ mod workflow_claim_tests {
             )
             .unwrap();
         assert!(store
-            .create_claimed_run("fixture-copy", 1, "test", &payload, Some("repo#7"))
+            .create_claimed_run("fixture-copy", 1, "test", &payload, Some("repo#7"), true)
             .is_err());
         store.update_run_status(&id, "waiting", None);
         assert!(store
-            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"), true)
             .is_err());
         store.update_run_status(&id, "succeeded", None);
         assert!(store
-            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"))
+            .create_claimed_run("fixture", 1, "test", &payload, Some("repo#7"), true)
             .is_ok());
         drop(store);
         let _ = std::fs::remove_file(path);

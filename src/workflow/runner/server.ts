@@ -39,7 +39,8 @@ export function createWorkflowHandler(options: WorkflowServerOptions) {
       res.writeHead(status, {
         "Content-Type": "application/json",
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "Access-Control-Allow-Methods":
+          "GET, POST, PUT, PATCH, DELETE, OPTIONS",
         "Access-Control-Allow-Headers":
           "Content-Type, Authorization, X-Session-Api-Key",
       });
@@ -49,7 +50,8 @@ export function createWorkflowHandler(options: WorkflowServerOptions) {
     if (method === "OPTIONS") {
       res.writeHead(204, {
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "Access-Control-Allow-Methods":
+          "GET, POST, PUT, PATCH, DELETE, OPTIONS",
         "Access-Control-Allow-Headers":
           "Content-Type, Authorization, X-Session-Api-Key",
       });
@@ -153,6 +155,19 @@ export function createWorkflowHandler(options: WorkflowServerOptions) {
             return true;
           }
           sendJson(200, wf);
+          return true;
+        }
+        if (method === "PATCH") {
+          const body = await readBody();
+          if (typeof body?.enabled !== "boolean") {
+            sendJson(400, { error: "Field 'enabled' must be a boolean" });
+            return true;
+          }
+          if (!store.setWorkflowEnabled(id, body.enabled)) {
+            sendJson(404, { error: `Workflow "${id}" not found` });
+            return true;
+          }
+          sendJson(200, { enabled: body.enabled });
           return true;
         }
         if (method === "DELETE") {

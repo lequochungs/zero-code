@@ -202,12 +202,23 @@ export class WorkflowStore {
     comment?: string,
     createdBy?: string,
   ): { id: string; version: number } {
+    return this.saveWorkflowDefinition(tomlContent, comment, createdBy, false);
+  }
+
+  private saveWorkflowDefinition(
+    tomlContent: string,
+    comment: string | undefined,
+    createdBy: string | undefined,
+    preserveEnabled: boolean,
+  ): { id: string; version: number } {
     const wf = parseToml(tomlContent);
     const now = Date.now();
+    const existing = this.getWorkflow(wf.id);
+    const currentVersion = existing?.version ?? 0;
 
-    const existing = this.db
-      .prepare("SELECT id FROM workflows WHERE id = ?")
-      .get(wf.id) as { id: string } | undefined;
+    if (existing?.toml.trim() === tomlContent.trim()) {
+      return { id: wf.id, version: currentVersion };
+    }
 
     if (!existing) {
       this.db
@@ -218,32 +229,19 @@ export class WorkflowStore {
     } else {
       this.db
         .prepare(
-          "UPDATE workflows SET name = ?, enabled = ?, updated_at = ? WHERE id = ?",
+          "UPDATE workflows SET name = ?, enabled = COALESCE(?, enabled), updated_at = ? WHERE id = ?",
         )
-        .run(wf.name, wf.enabled ? 1 : 0, now, wf.id);
+        .run(
+          wf.name,
+          !preserveEnabled && existing.workflow.enabled !== wf.enabled
+            ? Number(wf.enabled)
+            : null,
+          now,
+          wf.id,
+        );
     }
 
-    const maxVerRow = this.db
-      .prepare(
-        "SELECT MAX(version) as max_v FROM workflow_versions WHERE workflow_id = ?",
-      )
-      .get(wf.id) as { max_v: number | null } | undefined;
-
-    const currentMax = maxVerRow?.max_v ?? 0;
-
-    if (currentMax > 0) {
-      const latestVer = this.db
-        .prepare(
-          "SELECT toml_content FROM workflow_versions WHERE workflow_id = ? AND version = ?",
-        )
-        .get(wf.id, currentMax) as { toml_content: string } | undefined;
-
-      if (latestVer?.toml_content.trim() === tomlContent.trim()) {
-        return { id: wf.id, version: currentMax };
-      }
-    }
-
-    const nextVer = currentMax + 1;
+    const nextVer = currentVersion + 1;
     this.db
       .prepare(
         "INSERT INTO workflow_versions (workflow_id, version, toml_content, comment, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
@@ -258,6 +256,13 @@ export class WorkflowStore {
       );
 
     return { id: wf.id, version: nextVer };
+  }
+
+  public setWorkflowEnabled(id: string, enabled: boolean): boolean {
+    const result = this.db
+      .prepare("UPDATE workflows SET enabled = ? WHERE id = ?")
+      .run(Number(enabled), id);
+    return Number(result.changes) > 0;
   }
 
   public getWorkflow(id: string): {
@@ -384,7 +389,12 @@ export class WorkflowStore {
     }
 
     const rollbackComment = comment || `Rollback to version ${targetVersion}`;
-    return this.saveWorkflow(targetToml, rollbackComment, "system");
+    return this.saveWorkflowDefinition(
+      targetToml,
+      rollbackComment,
+      "system",
+      true,
+    );
   }
 
   // --- Run operations ---

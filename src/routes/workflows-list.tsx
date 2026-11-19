@@ -9,11 +9,13 @@ import {
   XCircle,
   Sparkles,
 } from "lucide-react";
+import { toast } from "react-hot-toast";
 import { TemplateLibraryModal } from "../components/features/workflow/editor/TemplateLibraryModal";
 import {
   fetchWorkflows,
   deleteWorkflow,
   saveWorkflow,
+  setWorkflowEnabled,
   type WorkflowSummary,
 } from "../workflow/client/api";
 
@@ -37,6 +39,7 @@ export default function WorkflowsListPage() {
   const [workflows, setWorkflows] = useState<WorkflowSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [showTemplatesModal, setShowTemplatesModal] = useState(false);
+  const [pendingStatus, setPendingStatus] = useState<Set<string>>(new Set());
 
   const load = () => {
     setLoading(true);
@@ -71,6 +74,29 @@ export default function WorkflowsListPage() {
       load();
     } catch (err: unknown) {
       alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggle = async (workflow: WorkflowSummary) => {
+    if (pendingStatus.has(workflow.id)) return;
+    setPendingStatus((pending) => new Set(pending).add(workflow.id));
+    try {
+      const { enabled } = await setWorkflowEnabled(
+        workflow.id,
+        !workflow.enabled,
+      );
+      setWorkflows((current) =>
+        current.map((wf) => (wf.id === workflow.id ? { ...wf, enabled } : wf)),
+      );
+      toast.success(`${workflow.name} ${enabled ? "enabled" : "disabled"}`);
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPendingStatus((pending) => {
+        const next = new Set(pending);
+        next.delete(workflow.id);
+        return next;
+      });
     }
   };
 
@@ -139,24 +165,38 @@ export default function WorkflowsListPage() {
                 className="flex flex-col justify-between rounded-2xl border border-neutral-800/80 bg-neutral-900/60 p-5 shadow-sm transition hover:border-neutral-700 hover:bg-neutral-900"
               >
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="rounded bg-sky-500/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-sky-400">
                       v{wf.latest_version}
                     </span>
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                        wf.enabled
-                          ? "bg-emerald-500/10 text-emerald-400"
-                          : "bg-neutral-800 text-neutral-400"
-                      }`}
-                    >
-                      {wf.enabled ? (
-                        <CheckCircle2 className="h-3 w-3" />
-                      ) : (
-                        <XCircle className="h-3 w-3" />
-                      )}
-                      {wf.enabled ? "Active" : "Disabled"}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                          wf.enabled
+                            ? "bg-emerald-500/10 text-emerald-400"
+                            : "bg-neutral-800 text-neutral-400"
+                        }`}
+                      >
+                        {wf.enabled ? (
+                          <CheckCircle2
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <XCircle className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        {wf.enabled ? "Active" : "Disabled"}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`${wf.enabled ? "Disable" : "Enable"} ${wf.name}`}
+                        aria-disabled={pendingStatus.has(wf.id)}
+                        onClick={() => void handleToggle(wf)}
+                        className="min-h-6 rounded-md border border-neutral-700 px-2 text-xs font-medium text-neutral-200 hover:bg-neutral-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-400 aria-disabled:cursor-wait aria-disabled:opacity-50"
+                      >
+                        {wf.enabled ? "Disable" : "Enable"}
+                      </button>
+                    </div>
                   </div>
 
                   <h3 className="mt-3 text-base font-semibold text-white">

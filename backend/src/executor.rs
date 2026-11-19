@@ -68,6 +68,7 @@ pub async fn execute_workflow_run(
         triggered_by,
         &payload,
         key.as_deref(),
+        true,
     )?;
     let run = state.store.get_run(&run_id).ok_or("Run vanished")?;
     let state = state.clone();
@@ -1323,6 +1324,7 @@ async fn execute_subflow_node(
         ),
         &payload,
         None,
+        false,
     )?;
     let mut next_chain = runtime.subflow_chain.clone();
     next_chain.push(workflow_id.trim().to_string());
@@ -1681,6 +1683,31 @@ pub async fn delete_workflow(
 ) -> Response {
     let deleted = state.store.delete_workflow(&id);
     Json(serde_json::json!({ "success": deleted })).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SetWorkflowEnabledBody {
+    enabled: bool,
+}
+
+pub async fn set_workflow_enabled(
+    State(state): State<Arc<AppState>>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SetWorkflowEnabledBody>,
+) -> Response {
+    match state.store.set_workflow_enabled(&id, body.enabled) {
+        Ok(true) => Json(serde_json::json!({ "enabled": body.enabled })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Workflow \"{id}\" not found") })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn get_workflow_versions(
