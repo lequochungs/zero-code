@@ -317,7 +317,7 @@ export default function WorkflowEditorPage() {
             type="button"
             onClick={() => setShowAIAssistant(true)}
             className="flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-gradient-to-r from-indigo-950/80 via-purple-950/60 to-neutral-900 px-2 py-1.5 text-xs font-semibold text-indigo-200 hover:border-indigo-500 hover:text-white shadow-sm transition-all sm:px-3"
-            title="Mô tả bằng lời để AI Agent tự động tạo hoặc sửa workflow"
+            title="Describe the workflow and let the agent build or edit it"
           >
             <Sparkles className="h-3.5 w-3.5 text-indigo-400 animate-pulse" />
             <span className="hidden sm:inline">AI Builder</span>

@@ -48,27 +48,26 @@ const QUICK_PROMPTS = [
   {
     label: "GitHub PR Code Review",
     prompt:
-      "Tạo workflow khi có GitHub PR opened: Codex Agent review code diff tìm lỗi và security vulnerability, sau đó comment lên PR và gửi Telegram thông báo.",
+      "Build a workflow that runs when a GitHub pull request opens: a Codex agent reviews the diff for bugs and security issues, comments on the PR, then sends a Telegram notification.",
   },
   {
     label: "Daily Scheduled Health Report",
     prompt:
-      "Tạo workflow chạy cron 9:00 AM hàng ngày: Gọi HTTP API kiểm tra hệ thống, dùng LLM tóm tắt các bất thường và gửi Telegram cho team.",
+      "Build a workflow on a 9:00 AM daily cron: call a health HTTP API, let an LLM summarise anomalies, and post the report to Telegram.",
   },
   {
     label: "Add Telegram Notification",
     prompt:
-      "Thêm một node Telegram Action để gửi thông báo kết quả vào cuối workflow.",
+      "Add a Telegram action node at the end of this workflow to post the result.",
   },
   {
     label: "Add Approval Gate",
     prompt:
-      "Thêm một node Gate chờ con người phê duyệt trước khi tiếp tục bước tiếp theo.",
+      "Add an approval gate node so a human confirms before the next step runs.",
   },
   {
     label: "Auto-arrange Layout",
-    prompt:
-      "Tự động tính toán lại tọa độ và sắp xếp các node trên canvas cho ngay ngắn, đẹp mắt.",
+    prompt: "Recompute the node coordinates and tidy the layout on the canvas.",
   },
 ];
 
@@ -82,7 +81,7 @@ export function WorkflowAIAssistantDrawer({
     {
       id: "welcome",
       sender: "assistant",
-      text: "Chào bạn! Tôi là AI Workflow Architect. Bạn có thể mô tả bằng lời bất kỳ luồng quy trình nào bạn muốn tạo hoặc chỉnh sửa thay vì phải kéo thả node thủ công. Hãy thử chọn một gợi ý hoặc nhập yêu cầu bên dưới nhé!",
+      text: "Describe the flow you want in words and I will build the nodes and edges for you. Pick a suggestion below or type a request to get started.",
       timestamp: Date.now(),
     },
   ]);
@@ -165,7 +164,7 @@ export function WorkflowAIAssistantDrawer({
     };
     setMessages((prev) => [...prev, userMsg]);
     setLoading(true);
-    setLoadingStep("Đang phân tích cấu trúc workflow...");
+    setLoadingStep("Reading the current workflow...");
 
     try {
       const currentToml = toToml(workflow);
@@ -198,53 +197,59 @@ Please update or extend the existing workflow to satisfy the request.`;
         const arranged = autoArrangeWorkflowNodes(workflow);
         agentResult = {
           explanation:
-            "Đã tự động sắp xếp và căn chỉnh lại toàn bộ các node trên canvas theo tiến trình DAG.",
+            "Recomputed every node position and re-laid the graph along its DAG order.",
           changes_summary: [
-            "Tự động tính toán lại tọa độ hiển thị cho từng node.",
+            "Recomputed the display coordinates for each node.",
           ],
           workflow: arranged,
           toml: toToml(arranged),
+          source: "offline",
         };
       } else {
         // Try calling real LLM completion
         try {
-          setLoadingStep("AI đang kiến tạo các nodes & edges...");
+          setLoadingStep("Generating nodes and edges...");
           const llmRes = await completeLLM({
             ...(selectedProvider ? { provider: selectedProvider.id } : {}),
             ...(modelId ? { model: modelId } : {}),
             prompt: promptPayload,
             system_prompt: WORKFLOW_AGENT_SYSTEM_PROMPT,
-            temperature: 0.2,
           });
 
-          setLoadingStep("Đang kiểm tra và xác thực schema...");
-          agentResult = parseAgentWorkflowResponse(
-            llmRes.text,
-            isModifyMode ? workflow : undefined,
-          );
+          setLoadingStep("Validating the generated schema...");
+          agentResult = {
+            ...parseAgentWorkflowResponse(
+              llmRes.text,
+              isModifyMode ? workflow : undefined,
+            ),
+            source: "model",
+          };
         } catch (llmErr) {
           console.warn(
             "LLM complete failed, switching to Smart Synthesizer:",
             llmErr,
           );
           toast.error(
-            `AI model không phản hồi (${
+            `The model did not answer (${
               llmErr instanceof Error ? llmErr.message : String(llmErr)
-            }). Đang dùng bộ sinh offline thay thế.`,
+            }). Falling back to the offline generator.`,
             { duration: 6000 },
           );
           // Graceful fallback: Synthesize using intelligent rule engine
-          setLoadingStep("Đang tổng hợp workflow...");
-          agentResult = synthesizeWorkflowFallback(
-            textToSend,
-            isModifyMode ? workflow : undefined,
-          );
+          setLoadingStep("Synthesising the workflow locally...");
+          agentResult = {
+            ...synthesizeWorkflowFallback(
+              textToSend,
+              isModifyMode ? workflow : undefined,
+            ),
+            source: "offline",
+          };
         }
       }
 
       if (!agentResult) {
         throw new Error(
-          "Không thể sinh workflow từ yêu cầu này. Vui lòng thử lại với mô tả chi tiết hơn.",
+          "Could not build a workflow from that request. Try a more specific description.",
         );
       }
 
@@ -265,7 +270,7 @@ Please update or extend the existing workflow to satisfy the request.`;
         {
           id: `assistant-err-${Date.now()}`,
           sender: "assistant",
-          text: `⚠️ Có lỗi xảy ra: ${errMsg}`,
+          text: `⚠️ Something went wrong: ${errMsg}`,
           timestamp: Date.now(),
         },
       ]);
@@ -278,12 +283,12 @@ Please update or extend the existing workflow to satisfy the request.`;
   const handleApply = (msgId: string, wf: Workflow) => {
     onApplyWorkflow(wf);
     setAppliedId(msgId);
-    toast.success("Đã áp dụng workflow lên Canvas thành công!");
+    toast.success("Workflow applied to the canvas.");
   };
 
   const handleCopyToml = (toml: string) => {
     navigator.clipboard.writeText(toml);
-    toast.success("Đã sao chép TOML vào clipboard!");
+    toast.success("TOML copied to the clipboard.");
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -309,7 +314,7 @@ Please update or extend the existing workflow to satisfy the request.`;
               </span>
             </h2>
             <p className="text-[11px] text-neutral-400">
-              Mô tả luồng tự động để AI kiến tạo nodes & dây kết nối
+              Describe a flow and let the model build the graph
             </p>
           </div>
         </div>
@@ -318,7 +323,7 @@ Please update or extend the existing workflow to satisfy the request.`;
           type="button"
           onClick={onClose}
           className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-800 hover:text-white transition-colors"
-          title="Đóng"
+          title="Close"
         >
           <X className="h-4 w-4" />
         </button>
@@ -345,9 +350,9 @@ Please update or extend the existing workflow to satisfy the request.`;
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-neutral-400 hover:text-neutral-200"
             }`}
-            title="Sửa hoặc thêm vào workflow hiện tại"
+            title="Extend the workflow you have open"
           >
-            Chỉnh sửa hiện tại
+            Modify current
           </button>
           <button
             type="button"
@@ -357,9 +362,9 @@ Please update or extend the existing workflow to satisfy the request.`;
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-neutral-400 hover:text-neutral-200"
             }`}
-            title="Tạo mới hoàn toàn từ đầu"
+            title="Start from an empty workflow"
           >
-            Tạo mới
+            New workflow
           </button>
         </div>
       </div>
@@ -374,13 +379,13 @@ Please update or extend the existing workflow to satisfy the request.`;
         {providerList.providers.length === 0 ? (
           <span className="text-[11px] text-amber-300/90">
             {providerList.error
-              ? `Không tải được providers: ${providerList.error}`
-              : "Chưa có provider nào."}{" "}
+              ? `Could not load providers: ${providerList.error}`
+              : "No providers configured."}{" "}
             <Link
               to="/settings/providers"
               className="underline decoration-dotted hover:text-amber-200"
             >
-              Cấu hình tại Settings → Providers
+              Configure in Settings → Providers
             </Link>
           </span>
         ) : (
@@ -427,9 +432,9 @@ Please update or extend the existing workflow to satisfy the request.`;
             <Link
               to="/settings/providers"
               className="ml-auto text-[10px] text-neutral-500 underline decoration-dotted hover:text-neutral-300"
-              title="Thêm hoặc sửa provider trong Settings"
+              title="Add or edit providers in Settings"
             >
-              Quản lý provider
+              Manage providers
             </Link>
           </>
         )}
@@ -455,6 +460,14 @@ Please update or extend the existing workflow to satisfy the request.`;
                 <div className="flex items-center gap-1.5 mb-1.5 text-[11px] font-medium text-indigo-400">
                   <Bot className="h-3.5 w-3.5" />
                   <span>Agent Architect</span>
+                  {msg.result?.source === "offline" && (
+                    <span
+                      className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[9px] font-normal text-amber-300"
+                      title="Built by the offline generator because the model request failed"
+                    >
+                      offline
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -465,7 +478,7 @@ Please update or extend the existing workflow to satisfy the request.`;
                   {msg.result.changes_summary && (
                     <div className="space-y-1">
                       <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400">
-                        Thay đổi:
+                        Changes:
                       </span>
                       <ul className="space-y-0.5 text-[11px] text-neutral-300">
                         {msg.result.changes_summary.map((item, idx) => (
@@ -516,9 +529,7 @@ Please update or extend the existing workflow to satisfy the request.`;
                     >
                       <Check className="h-3.5 w-3.5" />
                       <span>
-                        {appliedId === msg.id
-                          ? "Đã áp dụng"
-                          : "Áp dụng vào Canvas"}
+                        {appliedId === msg.id ? "Applied" : "Apply to canvas"}
                       </span>
                     </button>
 
@@ -531,7 +542,7 @@ Please update or extend the existing workflow to satisfy the request.`;
                     >
                       <Code className="h-3.5 w-3.5" />
                       <span>
-                        {showTomlId === msg.id ? "Ẩn TOML" : "Xem TOML"}
+                        {showTomlId === msg.id ? "Hide TOML" : "View TOML"}
                       </span>
                     </button>
 
@@ -539,7 +550,7 @@ Please update or extend the existing workflow to satisfy the request.`;
                       type="button"
                       onClick={() => handleCopyToml(msg.result!.toml)}
                       className="rounded-lg border border-neutral-700 p-1.5 text-neutral-400 hover:bg-neutral-800 hover:text-white transition-colors"
-                      title="Sao chép TOML"
+                      title="Copy TOML"
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
@@ -561,7 +572,7 @@ Please update or extend the existing workflow to satisfy the request.`;
             <div className="flex items-center gap-2.5 rounded-2xl rounded-tl-none border border-neutral-700/60 bg-neutral-800/90 p-3.5 text-xs text-neutral-300 shadow-sm">
               <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
               <span className="animate-pulse">
-                {loadingStep || "Đang xử lý..."}
+                {loadingStep || "Working..."}
               </span>
             </div>
           </div>
@@ -575,7 +586,7 @@ Please update or extend the existing workflow to satisfy the request.`;
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-400 flex items-center gap-1">
             <Zap className="h-3 w-3 text-amber-400" />
-            Gợi ý nhanh
+            Suggestions
           </span>
           <button
             type="button"
@@ -584,16 +595,16 @@ Please update or extend the existing workflow to satisfy the request.`;
                 {
                   id: "welcome",
                   sender: "assistant",
-                  text: "Hộp thoại đã được dọn sạch. Bạn hãy mô tả luồng workflow mong muốn nhé!",
+                  text: "Conversation cleared. Describe the workflow you want.",
                   timestamp: Date.now(),
                 },
               ])
             }
             className="text-[10px] text-neutral-500 hover:text-neutral-300 flex items-center gap-1"
-            title="Làm mới lịch sử chat"
+            title="Reset the conversation"
           >
             <RotateCcw className="h-2.5 w-2.5" />
-            Làm mới
+            Reset
           </button>
         </div>
 
@@ -621,7 +632,7 @@ Please update or extend the existing workflow to satisfy the request.`;
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
             disabled={loading}
-            placeholder="Mô tả workflow (vd: khi có webhook github thì chạy codex agent review rồi gửi telegram)..."
+            placeholder="Describe a workflow (e.g. on a GitHub webhook, run a Codex review, then send Telegram)..."
             rows={2}
             className="flex-1 resize-none bg-transparent px-2.5 py-1 text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none"
           />
@@ -631,7 +642,7 @@ Please update or extend the existing workflow to satisfy the request.`;
             disabled={!input.trim() || loading}
             onClick={() => handleSend()}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-indigo-600 text-white disabled:opacity-30 disabled:cursor-not-allowed hover:bg-indigo-500 transition-colors shadow-sm"
-            title="Gửi yêu cầu (Enter)"
+            title="Send (Enter)"
           >
             {loading ? (
               <Loader2 className="h-4 w-4 animate-spin" />
@@ -641,15 +652,14 @@ Please update or extend the existing workflow to satisfy the request.`;
           </button>
         </div>
         <p className="mt-1.5 text-center text-[10px] text-neutral-500">
-          Nhấn{" "}
           <kbd className="rounded bg-neutral-800 px-1 py-0.5 font-mono text-[9px]">
             Enter
           </kbd>{" "}
-          để gửi,{" "}
+          to send,{" "}
           <kbd className="rounded bg-neutral-800 px-1 py-0.5 font-mono text-[9px]">
             Shift + Enter
           </kbd>{" "}
-          để xuống dòng
+          for a new line
         </p>
       </div>
     </div>

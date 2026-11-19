@@ -472,7 +472,23 @@ impl Provider {
             .await
             .map_err(|_| "LLM request failed or timed out")?;
         if !res.status().is_success() {
-            return Err(format!("LLM provider returned HTTP {}", res.status()));
+            // Upstream rejections (unsupported temperature, response_format,
+            // oversized prompt) are otherwise indistinguishable from a 400 we
+            // caused, so keep the provider's own message.
+            let status = res.status();
+            let detail = res
+                .text()
+                .await
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let detail = detail.chars().take(300).collect::<String>();
+            return Err(if detail.is_empty() {
+                format!("LLM provider returned HTTP {status}")
+            } else {
+                format!("LLM provider returned HTTP {status}: {detail}")
+            });
         }
         let raw: Value = res.json().await.map_err(|_| "Invalid LLM response JSON")?;
         let choice = &raw["choices"][0];
