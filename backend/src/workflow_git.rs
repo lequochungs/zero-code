@@ -289,7 +289,7 @@ pub async fn verify_binding(binding: &Value, run_id: &str) -> Result<PathBuf, St
     Ok(cwd)
 }
 
-pub async fn verify_pr_binding(binding: &Value, snapshot: &Value) -> Result<(), String> {
+fn verify_pr_identity(binding: &Value, snapshot: &Value) -> Result<(), String> {
     if binding["repository"] != snapshot["repository"]
         || binding["push_branch"] != snapshot["head_branch"]
         || binding["base_branch"] != snapshot["base_branch"]
@@ -299,11 +299,91 @@ pub async fn verify_pr_binding(binding: &Value, snapshot: &Value) -> Result<(), 
     {
         return Err("PR repository, number, or branches do not match this worktree".into());
     }
-    let cwd = Path::new(binding["cwd"].as_str().ok_or("Missing worktree path")?);
-    if git(cwd, &["rev-parse", "HEAD"]).await? != snapshot["head_sha"].as_str().unwrap_or("") {
-        return Err("PR head changed or local checkout is not the exact PR head".into());
-    }
     Ok(())
+}
+
+/// The PR API can briefly return the pre-push SHA. Only wait for it while the
+/// actual remote branch still points at the exact local commit we verified.
+pub async fn verify_pr_binding(binding: &Value, snapshot: &Value) -> Result<Value, String> {
+    let repo = binding["repository"]
+        .as_str()
+        .ok_or("Missing bound repository")?;
+    let number = snapshot["number"].as_u64().ok_or("Missing PR number")?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        verify_pr_binding_with_refresh(
+            binding,
+            snapshot.clone(),
+            || async {
+                crate::workflow_github::pr_snapshot(
+                    repo,
+                    &crate::workflow_github::pull_request(repo, number).await?,
+                )
+            },
+            std::time::Duration::from_secs(2),
+            10,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        "Timed out confirming PR head; no checkout or remote branch was changed".to_string()
+    })?
+}
+
+async fn verify_pr_binding_with_refresh<F, Fut>(
+    binding: &Value,
+    mut snapshot: Value,
+    mut refresh: F,
+    retry_delay: std::time::Duration,
+    attempts: usize,
+) -> Result<Value, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    let cwd = verify_binding(binding, binding["run_id"].as_str().unwrap_or("")).await?;
+    let local = git(&cwd, &["rev-parse", "HEAD"]).await?;
+    let number = snapshot["number"].as_u64().ok_or("Missing PR number")?;
+    let branch = binding["push_branch"]
+        .as_str()
+        .ok_or("Missing push branch")?;
+    let remote_url = binding["push_origin_url"]
+        .as_str()
+        .ok_or("Missing push URL")?;
+    let refname = format!("refs/heads/{branch}");
+    for attempt in 0..attempts {
+        verify_pr_identity(binding, &snapshot)?;
+        if snapshot["number"].as_u64() != Some(number) {
+            return Err("GitHub returned a different PR during confirmation".into());
+        }
+        verify_binding(binding, binding["run_id"].as_str().unwrap_or("")).await?;
+        if git(&cwd, &["rev-parse", "HEAD"]).await? != local {
+            return Err("Local HEAD changed during PR confirmation".into());
+        }
+        let refs = git(&cwd, &["ls-remote", "--heads", remote_url, &refname]).await?;
+        let remote = refs.split_whitespace().next().unwrap_or("(missing)");
+        let api = snapshot["head_sha"].as_str().ok_or("Missing PR head SHA")?;
+        if remote != local {
+            return Err(format!(
+                "PR branch {branch} changed on remote: local={local}, remote={remote}, API={api}; refusing stale confirmation"
+            ));
+        }
+        if api == local {
+            return Ok(snapshot);
+        }
+        // An unrelated/newer API head is not post-push propagation delay.
+        git(&cwd, &["merge-base", "--is-ancestor", api, &local])
+            .await
+            .map_err(|_| format!("PR API head is not an ancestor of the verified commit: local={local}, remote={remote}, API={api}"))?;
+        if attempt + 1 == attempts {
+            return Err(format!(
+                "GitHub PR API has not caught up after push: local={local}, remote={remote}, API={api}; retry confirmation later"
+            ));
+        }
+        tokio::time::sleep(retry_delay).await;
+        snapshot = refresh().await?;
+    }
+    Err("PR confirmation requires at least one attempt".into())
 }
 
 pub async fn review_fingerprint(cwd: &Path) -> Result<String, String> {
@@ -477,6 +557,135 @@ mod isolation_tests {
             root,
             json!({"cwd":source,"base_branch":"main","repository":"fixture/project","workspace_id":"fixture"}),
         )
+    }
+
+    #[tokio::test]
+    async fn confirmation_waits_for_stale_api_and_returns_the_pushed_head() {
+        let (root, source) = fixture().await;
+        let tree = create_worktree(&root, "confirm-run", "tree", &source, None)
+            .await
+            .unwrap();
+        let cwd = Path::new(tree["cwd"].as_str().unwrap());
+        std::fs::write(cwd.join("file.txt"), "implementation").unwrap();
+        let initial = publish(cwd, &json!({"message":"Implement"}), &tree)
+            .await
+            .unwrap();
+        let stale = json!({
+            "number":17, "repository":"fixture/project",
+            "head_branch":tree["push_branch"], "base_branch":"main",
+            "head_sha":initial["commit"]
+        });
+        std::fs::write(cwd.join("file.txt"), "review fix").unwrap();
+        let pushed = publish(
+            cwd,
+            &json!({"message":"Fix review", "expected_head":initial["commit"]}),
+            &tree,
+        )
+        .await
+        .unwrap();
+        let mut fresh = stale.clone();
+        fresh["head_sha"] = pushed["commit"].clone();
+        let mut requests = 0;
+        let confirmed = verify_pr_binding_with_refresh(
+            &tree,
+            stale.clone(),
+            || {
+                requests += 1;
+                std::future::ready(Ok(if requests == 1 {
+                    stale.clone()
+                } else {
+                    fresh.clone()
+                }))
+            },
+            std::time::Duration::ZERO,
+            3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(confirmed["head_sha"], pushed["commit"]);
+        assert_eq!(
+            git(cwd, &["rev-parse", "HEAD"]).await.unwrap(),
+            pushed["commit"]
+        );
+        let error = verify_pr_binding_with_refresh(
+            &tree,
+            stale.clone(),
+            || std::future::ready(Ok(stale.clone())),
+            std::time::Duration::ZERO,
+            2,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("has not caught up"));
+        assert!(error.contains(pushed["commit"].as_str().unwrap()));
+
+        // A cached API success must not hide a real remote update.
+        let refname = format!("refs/heads/{}", tree["push_branch"].as_str().unwrap());
+        git(
+            &root.join("remote.git"),
+            &["update-ref", &refname, initial["commit"].as_str().unwrap()],
+        )
+        .await
+        .unwrap();
+        let error = verify_pr_binding_with_refresh(
+            &tree,
+            fresh,
+            || std::future::ready(Err("Must reject remote changes without retrying API".into())),
+            std::time::Duration::ZERO,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("changed on remote"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_rejects_retargeted_pr_and_checkout_changes_during_refresh() {
+        let (root, source) = fixture().await;
+        let tree = create_worktree(&root, "confirm-run", "tree", &source, None)
+            .await
+            .unwrap();
+        let cwd = Path::new(tree["cwd"].as_str().unwrap());
+        std::fs::write(cwd.join("file.txt"), "implementation").unwrap();
+        let pushed = publish(cwd, &json!({"message":"Implement"}), &tree)
+            .await
+            .unwrap();
+        let stale = json!({
+            "number":17, "repository":"fixture/project",
+            "head_branch":tree["push_branch"], "base_branch":"main",
+            "head_sha":tree["start_commit"]
+        });
+        let mut retargeted = stale.clone();
+        retargeted["base_branch"] = json!("another-base");
+        assert!(verify_pr_binding_with_refresh(
+            &tree,
+            stale.clone(),
+            || std::future::ready(Ok(retargeted.clone())),
+            std::time::Duration::ZERO,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .contains("branches do not match"));
+
+        let mut fresh = stale.clone();
+        fresh["head_sha"] = pushed["commit"].clone();
+        assert!(verify_pr_binding_with_refresh(
+            &tree,
+            stale,
+            || async {
+                git(cwd, &["switch", "-c", "wrong-checkout"]).await?;
+                Ok(fresh.clone())
+            },
+            std::time::Duration::ZERO,
+            2,
+        )
+        .await
+        .unwrap_err()
+        .contains("branch no longer matches"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -319,6 +319,10 @@ run concurrently. Updates require the expected PR head and a fast-forward
 ancestor check plus an atomic SHA lease. A changed remote head, wrong checkout,
 or retargeted/closed PR stops the update instead of overwriting another change.
 The runner verifies the remote head again before reporting success. These
+checks tolerate a temporarily stale GitHub PR API after a push: confirmation
+waits up to 30 seconds for the API head to catch up, provided the actual remote
+branch still matches the local commit. Real remote or checkout changes fail
+immediately, and the confirmed output contains the refreshed SHA. These
 checks protect workflow routing; full-access agents still share the host OS.
 Workflow steps using the shared CUA desktop take turns, while other PR work
 continues concurrently, so two workflow agents cannot drive the same browser

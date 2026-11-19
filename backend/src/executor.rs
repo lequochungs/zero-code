@@ -760,7 +760,7 @@ fn execute_node<'a>(
                         }
                     }
                 }
-                let output = if connector == "git" && action == "publish" {
+                let mut output = if connector == "git" && action == "publish" {
                     crate::workflow_git::publish(
                         cwd.as_deref().ok_or("Publish requires workspace_from")?,
                         &params,
@@ -802,7 +802,11 @@ fn execute_node<'a>(
                                 .await?,
                             )?
                         };
-                        crate::workflow_git::verify_pr_binding(binding, &snapshot).await?;
+                        let snapshot =
+                            crate::workflow_git::verify_pr_binding(binding, &snapshot).await?;
+                        if action == "pull_request.get" {
+                            output = snapshot.clone();
+                        }
                         let number = snapshot["number"].as_u64().ok_or("Missing PR number")?;
                         runtime.state.store.claim_resource(
                             &runtime.run_id,
