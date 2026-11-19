@@ -142,6 +142,10 @@ pub fn parse_workflow_toml(toml_content: &str) -> Result<serde_json::Value, Stri
 
 impl WorkflowStore {
     pub fn open(db_path: &Path) -> Arc<Self> {
+        Self::open_with_chat_cleanup(db_path, true)
+    }
+
+    pub fn open_with_chat_cleanup(db_path: &Path, cleanup_chats: bool) -> Arc<Self> {
         let mut conn = Connection::open(db_path).expect("failed to open SQLite database");
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .expect("Set SQLite busy timeout");
@@ -188,6 +192,14 @@ impl WorkflowStore {
             CREATE TABLE IF NOT EXISTS workflow_resource_claims (
               resource_key TEXT PRIMARY KEY,
               run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE
+            );
+            CREATE TABLE IF NOT EXISTS run_retry_attempts (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+              node_id TEXT NOT NULL,
+              config TEXT NOT NULL,
+              previous_error TEXT,
+              created_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS workflow_agent_limit (
@@ -291,10 +303,12 @@ impl WorkflowStore {
 
         // Nothing can be running yet: this process owns the in-memory sessions.
         // A leftover "running" row would make the UI spin forever again.
-        let _ = conn.execute(
-            "UPDATE chat_conversations SET status = 'idle' WHERE status <> 'idle'",
-            [],
-        );
+        if cleanup_chats {
+            let _ = conn.execute(
+                "UPDATE chat_conversations SET status = 'idle' WHERE status <> 'idle'",
+                [],
+            );
+        }
 
         Arc::new(Self {
             conn: Mutex::new(conn),
@@ -668,6 +682,82 @@ impl WorkflowStore {
             params![resource, run_id],
         )
         .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn retry_config(&self, run_id: &str) -> serde_json::Value {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT config FROM run_retry_attempts WHERE run_id=?1 ORDER BY id DESC LIMIT 1",
+                params![run_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    pub fn claim_retry(
+        &self,
+        run_id: &str,
+        node_id: &str,
+        resources: &[String],
+        config: &serde_json::Value,
+    ) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let (status, key, error): (String, Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT status,item_key,error FROM runs WHERE id=?1",
+                params![run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        if status != "failed" {
+            return Err("Only failed workflow runs can be retried".into());
+        }
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id!=?1 AND item_key=?2 AND status IN ('running','waiting'))",
+            params![run_id,key], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if busy {
+            return Err("This item already has an active workflow run".into());
+        }
+        tx.execute(
+            "DELETE FROM workflow_resource_claims WHERE run_id IN (SELECT id FROM runs WHERE status NOT IN ('running','waiting'))",
+            [],
+        ).map_err(|e| e.to_string())?;
+        for resource in resources {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT run_id FROM workflow_resource_claims WHERE resource_key=?1",
+                    params![resource],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if owner.is_some_and(|owner| owner != run_id) {
+                return Err(format!("Another active run owns {resource}"));
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO workflow_resource_claims(resource_key,run_id) VALUES (?1,?2)",
+                params![resource,run_id],
+            ).map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO run_retry_attempts(run_id,node_id,config,previous_error,created_at) VALUES (?1,?2,?3,?4,?5)",
+            params![run_id,node_id,config.to_string(),error,now_ms()],
+        ).map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE runs SET status='running',error=NULL,finished_at=NULL,agent_queue_managed=1 WHERE id=?1",
+            params![run_id],
+        ).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -1601,6 +1691,96 @@ mod chat_store_tests {
 #[cfg(test)]
 mod workflow_claim_tests {
     use super::*;
+    #[test]
+    fn retry_is_atomic_reclaims_resources_and_keeps_failure_history() {
+        let path = std::env::temp_dir().join(format!("zc-retry-{}.db", uuid::Uuid::new_v4()));
+        let store = WorkflowStore::open(&path);
+        store
+            .save_workflow("id='fixture'\nname='Fixture'\n", None, None)
+            .unwrap();
+        let run = store
+            .create_claimed_run(
+                "fixture",
+                1,
+                "test",
+                &serde_json::json!({}),
+                Some("issue#1"),
+                true,
+            )
+            .unwrap();
+        store.update_run_status(&run, "failed", Some("quota exhausted"));
+        store.upsert_conversation(
+            "active-chat",
+            "workspace",
+            "",
+            "codex",
+            None,
+            None,
+            None,
+            None,
+            None,
+            "running",
+        );
+        let other = WorkflowStore::open_with_chat_cleanup(&path, false);
+        assert_eq!(
+            store.get_conversation("active-chat").unwrap().status,
+            "running"
+        );
+        let busy = other
+            .create_claimed_run(
+                "fixture",
+                1,
+                "test",
+                &serde_json::json!({}),
+                Some("issue#1"),
+                true,
+            )
+            .unwrap();
+        assert!(store
+            .claim_retry(&run, "implement", &[], &serde_json::json!({}))
+            .is_err());
+        other.update_run_status(&busy, "succeeded", None);
+        let owner = other
+            .create_claimed_run(
+                "fixture",
+                1,
+                "test",
+                &serde_json::json!({}),
+                Some("issue#2"),
+                true,
+            )
+            .unwrap();
+        let resources = vec!["github:pr:fixture/project#17".to_string()];
+        other.claim_resource(&owner, &resources[0]).unwrap();
+        assert!(store
+            .claim_retry(&run, "implement", &resources, &serde_json::json!({}))
+            .is_err());
+        other.update_run_status(&owner, "succeeded", None);
+        let config = serde_json::json!({"agent_model":"available-model","llm_provider":"test"});
+        store
+            .claim_retry(&run, "implement", &resources, &config)
+            .unwrap();
+        assert!(other
+            .claim_retry(&run, "implement", &resources, &config)
+            .is_err());
+        let resumed = store.get_run(&run).unwrap();
+        assert_eq!(resumed.status, "running");
+        assert!(resumed.error.is_none());
+        assert!(resumed.finished_at.is_none());
+        assert_eq!(store.retry_config(&run), config);
+        let conn = Connection::open(&path).unwrap();
+        let previous: String = conn
+            .query_row(
+                "SELECT previous_error FROM run_retry_attempts WHERE run_id=?1",
+                params![run],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(previous, "quota exhausted");
+        drop((store, other, conn));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn pr_claims_exclude_other_runs_and_release_terminal_owners() {
         let path = std::env::temp_dir().join(format!("zc-resource-{}.db", uuid::Uuid::new_v4()));

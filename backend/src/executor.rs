@@ -148,16 +148,29 @@ pub async fn resume_workflow_run(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     state.store.update_run_status(run_id, "running", None);
-    run_with_timeout(state, run_id, &workflow, Some(&gate.node_id), 0, &[])
-        .await
-        .map_err(|error| error)?
+    run_with_timeout(
+        state,
+        run_id,
+        &workflow,
+        Some(ResumePoint::After(&gate.node_id)),
+        0,
+        &[],
+    )
+    .await
+    .map_err(|error| error)?
+}
+
+#[derive(Clone, Copy)]
+enum ResumePoint<'a> {
+    After(&'a str),
+    At(&'a str),
 }
 
 async fn run_with_timeout(
     state: &Arc<AppState>,
     run_id: &str,
     workflow: &serde_json::Value,
-    start_after_node_id: Option<&str>,
+    resume: Option<ResumePoint<'_>>,
     subflow_depth: usize,
     subflow_chain: &[String],
 ) -> Result<Result<RunRecord, String>, String> {
@@ -171,7 +184,7 @@ async fn run_with_timeout(
             state,
             run_id,
             workflow,
-            start_after_node_id,
+            resume,
             subflow_depth,
             subflow_chain,
         ),
@@ -277,7 +290,7 @@ async fn run_from_node(
     state: &Arc<AppState>,
     run_id: &str,
     workflow: &serde_json::Value,
-    start_after_node_id: Option<&str>,
+    resume: Option<ResumePoint<'_>>,
     subflow_depth: usize,
     subflow_chain: &[String],
 ) -> Result<RunRecord, String> {
@@ -304,7 +317,7 @@ async fn run_from_node(
     };
     let trigger_id = trigger["id"].as_str().unwrap_or("trigger").to_string();
 
-    if start_after_node_id.is_none()
+    if resume.is_none()
         && runtime
             .state
             .store
@@ -325,10 +338,25 @@ async fn run_from_node(
         set_node_output(&mut context, &trigger_id, trigger_output);
     }
 
-    let result = if let Some(after) = start_after_node_id {
-        runtime.execute_graph_path(after, context).await
-    } else {
-        runtime.execute_graph_path(&trigger_id, context).await
+    let result = match resume {
+        Some(ResumePoint::After(after)) => runtime.execute_graph_path(after, context).await,
+        Some(ResumePoint::At(node_id)) => {
+            match record_and_execute_node(&runtime, node_id, &mut context, false).await {
+                Ok(execution) => {
+                    if let Some(terminal) = execution.terminal {
+                        Ok(PathResult {
+                            context,
+                            terminal: Some(terminal),
+                            last_output: execution.output,
+                        })
+                    } else {
+                        runtime.execute_graph_path(node_id, context).await
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+        None => runtime.execute_graph_path(&trigger_id, context).await,
     };
 
     match result {
@@ -408,10 +436,25 @@ impl WorkflowRuntime {
     fn new(
         state: Arc<AppState>,
         run_id: String,
-        workflow: serde_json::Value,
+        mut workflow: serde_json::Value,
         subflow_depth: usize,
         mut subflow_chain: Vec<String>,
     ) -> Self {
+        let retry = state.store.retry_config(&run_id);
+        if let Some(nodes) = workflow["nodes"].as_array_mut() {
+            for node in nodes.iter_mut().filter(|node| node["type"] == "agent") {
+                if node["id"] == retry["resumed_node"] {
+                    if let Some(model) = retry["agent_model"].as_str() {
+                        node["model"] = serde_json::json!(model);
+                        node["llm_provider"] = retry["llm_provider"].clone();
+                    }
+                    let prompt = node["prompt"].as_str().unwrap_or("");
+                    node["prompt"] = serde_json::json!(format!(
+                        "CONTINUATION AFTER A FAILED STEP: This is the same run, worktree, and branch. Inspect git status and git diff first, preserve partial edits, and complete the remaining work. Do not recreate the checkout or restart completed preparation steps.\n\n{prompt}"
+                    ));
+                }
+            }
+        }
         let nodes = workflow["nodes"].as_array().cloned().unwrap_or_default();
         let edges = workflow["edges"].as_array().cloned().unwrap_or_default();
         let node_map = nodes
@@ -2402,7 +2445,10 @@ pub async fn get_run(
             .into_response();
     };
     let steps = state.store.get_run_steps(&run_id);
-    Json(serde_json::json!({ "run": run, "steps": steps })).into_response()
+    Json(serde_json::json!({
+        "run": run, "steps": steps, "retry": state.store.retry_config(&run_id)
+    }))
+    .into_response()
 }
 
 pub async fn cancel_run(
@@ -2413,6 +2459,138 @@ pub async fn cancel_run(
         .store
         .update_run_status(&run_id, "cancelled", Some("Cancelled by user via API"));
     Json(serde_json::json!({ "success": true })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct RetryRunBody {
+    agent_model: Option<String>,
+    llm_provider: Option<String>,
+}
+
+async fn retry_failed_run(
+    state: &Arc<AppState>,
+    run_id: &str,
+    body: RetryRunBody,
+) -> Result<(RunRecord, String), String> {
+    let run = state
+        .store
+        .get_run(run_id)
+        .ok_or("Workflow run not found")?;
+    if run.status != "failed" {
+        return Err("Only failed workflow runs can be retried".into());
+    }
+    let record = state
+        .store
+        .get_workflow_at_version(&run.workflow_id, run.workflow_version)
+        .ok_or("The run's workflow version is missing")?;
+    let workflow = record["workflow"].clone();
+    let steps = state.store.get_run_steps(run_id);
+    let failed = steps
+        .last()
+        .filter(|step| step.status == "failed")
+        .ok_or("Run has no failed step that can be safely retried")?;
+    let nodes = workflow["nodes"]
+        .as_array()
+        .ok_or("Workflow nodes are missing")?;
+    let node = nodes
+        .iter()
+        .find(|node| node["id"].as_str() == Some(&failed.node_id))
+        .ok_or("Failed node is missing from the recorded workflow version")?;
+    if matches!(node["type"].as_str(), Some("parallel" | "loop" | "subflow")) {
+        return Err(
+            "Retry of composite steps requires a new run to avoid repeating completed branches"
+                .into(),
+        );
+    }
+    let mut config = state.store.retry_config(run_id);
+    match (&body.agent_model, &body.llm_provider) {
+        (Some(model), Some(provider_id)) => {
+            let provider = state
+                .providers
+                .resolve(Some(provider_id))?
+                .ok_or("Retry provider is not configured")?;
+            if !provider
+                .models
+                .iter()
+                .any(|candidate| candidate.id == *model)
+            {
+                return Err("Retry model is not in the provider catalog".into());
+            }
+            config = serde_json::json!({"agent_model":model,"llm_provider":provider_id});
+        }
+        (None, None) => {}
+        _ => return Err("Provide both agent_model and llm_provider for a model override".into()),
+    }
+    let mut resources = Vec::new();
+    for worktree in nodes.iter().filter(|node| node["type"] == "worktree") {
+        let id = worktree["id"].as_str().unwrap_or("");
+        if let Some(step) = steps
+            .iter()
+            .rev()
+            .find(|s| s.node_id == id && s.status == "succeeded")
+        {
+            let binding = &step.output;
+            crate::workflow_git::verify_binding(binding, run_id).await?;
+            if let (Some(repo), Some(number)) = (
+                binding["repository"].as_str(),
+                binding["pull_number"].as_u64(),
+            ) {
+                resources.push(format!("github:pr:{}#{number}", repo.to_lowercase()));
+            }
+        }
+    }
+    for step in steps.iter().filter(|step| step.status == "succeeded") {
+        let output = &step.output;
+        if let (Some(repo), Some(number)) =
+            (output["repository"].as_str(), output["number"].as_u64())
+        {
+            resources.push(format!("github:pr:{}#{number}", repo.to_lowercase()));
+        }
+    }
+    config["resumed_node"] = serde_json::json!(failed.node_id);
+    state
+        .store
+        .claim_retry(run_id, &failed.node_id, &resources, &config)?;
+    let resumed_node = failed.node_id.clone();
+    let next_node = resumed_node.clone();
+    let state = state.clone();
+    let run_id = run_id.to_string();
+    let updated = state.store.get_run(&run_id).ok_or("Run vanished")?;
+    tokio::spawn(async move {
+        match run_with_timeout(
+            &state,
+            &run_id,
+            &workflow,
+            Some(ResumePoint::At(&next_node)),
+            0,
+            &[],
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) | Err(error) => {
+                state
+                    .store
+                    .update_run_status(&run_id, "failed", Some(&error))
+            }
+        }
+    });
+    Ok((updated, resumed_node))
+}
+
+pub async fn retry_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<String>,
+    Json(body): Json<RetryRunBody>,
+) -> Response {
+    match retry_failed_run(&state, &run_id, body).await {
+        Ok((run, node)) => Json(serde_json::json!({"run":run,"resumed_node":node})).into_response(),
+        Err(error) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":error})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn list_gates(State(state): State<Arc<AppState>>) -> Response {

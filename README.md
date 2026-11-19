@@ -300,6 +300,17 @@ partial edits. Cancellation and provider errors are not retried, and the total
 workflow time limit still applies. The Issue → PR template allows 45 minutes
 per implementation attempt, 35 per review attempt, and one timeout retry each.
 
+`POST /api/runs/:id/retry` resumes a failed run at its failed step, preserving
+completed steps, partial edits, and the original worktree and branch. Send `{}`
+to keep its model, or both `llm_provider` and `agent_model` to use an available
+model for the resumed agent step. Retries acquire the item and PR claims
+atomically, use the workflow agent queue, and receive a fresh bounded run budget.
+The original error and any model override are recorded in `run_retry_attempts`.
+Composite steps require a new run to avoid repeating completed branches.
+An auxiliary backend can set `ZC_WORKFLOW_WORKER=1` and a separate `PORT` while
+sharing the data directory and database. It does not poll triggers or reset
+chat statuses owned by the main backend.
+
 Workflow agent nodes share a FIFO queue with **2 active agents** by default,
 across all workflows and backend workers using the same database. Set
 `WORKFLOW_MAX_CONCURRENT_AGENTS` to a positive integer and restart the backend

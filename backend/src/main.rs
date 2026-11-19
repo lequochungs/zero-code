@@ -218,7 +218,12 @@ async fn main() {
     let db_path = env::var("WORKFLOW_DB_PATH")
         .map(PathBuf::from)
         .unwrap_or_else(|_| root_dir.join("workflows.db"));
-    let store = WorkflowStore::open(&db_path);
+    let workflow_worker = env::var("ZC_WORKFLOW_WORKER").as_deref() == Ok("1");
+    let store = if workflow_worker {
+        WorkflowStore::open_with_chat_cleanup(&db_path, false)
+    } else {
+        WorkflowStore::open(&db_path)
+    };
     if let Ok(raw) = env::var("WORKFLOW_MAX_CONCURRENT_AGENTS") {
         let capacity = workflow_agent_queue::parse_limit(&raw)
             .expect("Invalid workflow agent concurrency limit");
@@ -309,6 +314,7 @@ async fn main() {
         .route("/api/runs", get(executor::list_runs))
         .route("/api/runs/{id}", get(executor::get_run))
         .route("/api/runs/{id}/cancel", post(executor::cancel_run))
+        .route("/api/runs/{id}/retry", post(executor::retry_run))
         // Workflow monitor: one snapshot for the live table, one SSE twin, and
         // a per-run detail with steps, gates and the executed definition.
         .route("/api/monitor", get(executor::monitor))
@@ -344,9 +350,11 @@ async fn main() {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(60);
     let sched_state = state.clone();
-    tokio::spawn(async move {
-        scheduler::run_scheduler_loop(sched_state, poll_interval).await;
-    });
+    if !workflow_worker {
+        tokio::spawn(async move {
+            scheduler::run_scheduler_loop(sched_state, poll_interval).await;
+        });
+    }
     // A restart used to orphan every adapter that was mid-turn: nothing ran
     // our cleanup, so the codex-acp children outlived the server. Stop them
     // before leaving, then exit.
