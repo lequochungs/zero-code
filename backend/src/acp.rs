@@ -2207,9 +2207,27 @@ impl ManagedAcpSession {
                         }
                     }
                 }
-                Err(err) => eprintln!(
-                    "[zero-code-rust] set_config_option {actual_id}={model_value} failed: {err}"
-                ),
+                Err(err) => {
+                    eprintln!(
+                        "[zero-code-rust] set_config_option {actual_id}={model_value} failed: {err}"
+                    );
+                    // An adapter that rejects the id keeps its previous model, so
+                    // say it out loud instead of running a model nobody picked.
+                    if actual_id == "model" {
+                        let hint = if self.provider == "agy" {
+                            " Declare it in the AGY admin settings file."
+                        } else {
+                            ""
+                        };
+                        self.broadcast(&serde_json::json!({
+                            "type": "error",
+                            "message": format!(
+                                "{model_value} is not available to the {} agent, which kept its previous model.{hint}",
+                                self.provider
+                            ),
+                        }));
+                    }
+                }
             }
         }
     }

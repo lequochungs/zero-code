@@ -223,6 +223,41 @@ fn agy_gemini_flash_alias<'a>(models: &'a [Model], selected: &'a str) -> Option<
         .map(|model| model.id.as_str())
 }
 
+/// AGY 1.5.x reads model metadata from one fixed file per platform and does
+/// not honour `ANTIGRAVITY_ADMIN_SETTINGS_PATH`, so a per-provider copy never
+/// reaches the adapter. Models it does not know there fall back to a 32k
+/// context / 4k output default.
+fn agy_admin_settings_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        env::var_os("HOME").map(|home| {
+            PathBuf::from(home).join("Library/Application Support/Antigravity/admin_settings.json")
+        })
+    } else if cfg!(windows) {
+        env::var_os("PROGRAMDATA").map(|dir| {
+            PathBuf::from(dir)
+                .join("Antigravity")
+                .join("admin_settings.json")
+        })
+    } else {
+        Some(PathBuf::from("/etc/antigravity/admin_settings.json"))
+    }
+}
+
+/// Model ids the adapter will find in its own admin settings file.
+fn agy_declared_models(path: &Path) -> Option<HashSet<String>> {
+    let raw = fs::read(path).ok()?;
+    let parsed: Value = serde_json::from_slice(&raw).ok()?;
+    Some(
+        parsed
+            .pointer("/models/list")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(|model| model.get("modelId").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
 impl Provider {
     pub fn instructions_for_model(&self, model: &str) -> Option<&str> {
         self.catalog
@@ -332,26 +367,31 @@ impl Provider {
                 // Leave room for input even when the catalog's maximum completion is as large as its context.
                 Ok(json!({"modelId":m.id,"displayName":m.name,"maxTokens":context,"maxOutputTokens":output.min(context / 4),"supportsThinking":!m.reasoning_levels.is_empty(),"supportsImages":m.supports_images}))
             }).collect::<Result<Vec<_>,String>>()?;
-            // The adapter resolves `gemini-3.8-flash` itself, but it needs the
-            // token limits it is not allowed to guess.
-            let mut models = models;
-            if let Some(source) = self.models.iter().find(|m| Some(m.id.as_str()) == concrete) {
-                let context = source.context_window.unwrap_or(1_048_576);
-                let output = source.max_output_tokens.unwrap_or(65_536);
-                models.push(json!({
-                    "modelId": "gemini-3.8-flash",
-                    "displayName": "Gemini 3.8 Flash",
-                    "maxTokens": context,
-                    "maxOutputTokens": output.min(context / 4),
-                    "supportsThinking": true,
-                    "supportsImages": source.supports_images,
-                }));
-            }
             let path = dir.join("admin_settings.json");
             private_write(
                 &path,
                 &serde_json::to_vec(&json!({"models":{"list":models}})).unwrap(),
             )?;
+            // Keep the copy for adapters that honour the override, but AGY
+            // itself only reads its system file; say so when the catalogue is
+            // missing there, because unknown models get 32k/4k defaults.
+            if let Some(system) = agy_admin_settings_path() {
+                if let Some(declared) = agy_declared_models(&system) {
+                    let missing: Vec<&str> = self
+                        .models
+                        .iter()
+                        .map(|m| m.id.as_str())
+                        .filter(|id| !declared.contains(*id))
+                        .collect();
+                    if !missing.is_empty() {
+                        eprintln!(
+                            "[zero-code-rust] AGY reads {}; these models are not declared there, so AGY falls back to 32k context / 4k output: {}",
+                            system.display(),
+                            missing.join(", ")
+                        );
+                    }
+                }
+            }
             vars.insert(
                 "ANTIGRAVITY_ADMIN_SETTINGS_PATH".into(),
                 path.to_string_lossy().into(),
@@ -879,14 +919,6 @@ mod tests {
         let gateway = agy.get("AGY_LLM_GATEWAY_MODELS").unwrap();
         assert!(gateway.split(',').any(|id| id == "gemini-3.8-flash"));
         assert_eq!(agy["AGY_LLM_GATEWAY_TIER_PRO"], "gemini-3.8-flash-medium");
-        let admin: Value =
-            serde_json::from_slice(&fs::read(&agy["ANTIGRAVITY_ADMIN_SETTINGS_PATH"]).unwrap())
-                .unwrap();
-        assert!(admin["models"]["list"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["modelId"] == "gemini-3.8-flash"));
 
         let codex = p
             .engine_env(&dir, "codex", Some("gemini-3.8-flash-medium"))

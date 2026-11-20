@@ -285,11 +285,14 @@ starting the agent. It includes devDependencies even when the backend runs with
 An installation failure stops the run before spending an agent attempt. Adapt
 the preparation and check commands to the selected repository's package manager.
 
-After publishing, a reviewer agent reviews the exact PR head and fixes defects
-directly in the implementer's worktree and local branch. Verification runs before
-the runner pushes fixes to the existing PR branch. Failed checks return to the
-reviewer; unresolved findings trigger another review, with at most three
-attempts per node. Malformed review output fails the run.
+After publishing, a reviewer agent checks the PR diff against the issue and fixes
+concrete defects in the implementer's worktree and local branch. It runs only
+regression tests that cover the reported behavior or a defect introduced by the
+PR. For UI issues, it runs the relevant test case headless. The `fix_check` node
+runs the configured project checks before the runner pushes fixes to the PR.
+Failed checks return to the reviewer; unresolved findings trigger another
+review, with at most three attempts per node. Malformed review output fails the
+run.
 An existing open issue PR enters this review/fix path directly; closed or merged
 PRs are skipped. Fork PRs are rejected for automatic fixes.
 
@@ -507,10 +510,14 @@ live under `$ZC_DATA_DIR/provider-runtime/<provider-id>/`:
   configuration. Web search is disabled because compatible providers need not
   implement OpenAI-hosted tools. App-owned Codex sessions stay separate from
   personal Codex sessions. Older conversations continue using their native engine configuration.
-- AGY gets `ANTIGRAVITY_ADMIN_SETTINGS_PATH` and gateway environment variables.
-  It requires explicit `context_window` and `max_output_tokens` in the catalog;
-  missing limits produce an actionable error. Its runtime output budget is
-  capped at a quarter of context; the catalog's declared maximum stays intact.
+- AGY gets its gateway environment variables plus a per-provider
+  `admin_settings.json`. It requires explicit `context_window` and
+  `max_output_tokens` in the catalog; missing limits produce an actionable
+  error. Its runtime output budget is capped at a quarter of context; the
+  catalog's declared maximum stays intact. `agy` 1.5.x ignores
+  `ANTIGRAVITY_ADMIN_SETTINGS_PATH` and only reads its own system file, so the
+  backend logs the models missing from that file instead of pretending the
+  per-provider copy is in effect.
 - Workflow LLM nodes call `/chat/completions` directly with the same credentials.
   Failures and truncated/invalid JSON output fail the step instead of generating
   a placeholder response. The default completion budget is capped at 8,192 tokens.
@@ -605,9 +612,14 @@ AGY_LLM_GATEWAY_TIER_FLASH_LITE="deepseek-v4.1-flash"
 
 **Configuration File Location:**
 - **Linux**: `/etc/antigravity/admin_settings.json`
-- **macOS**: `/Library/Application Support/Antigravity/admin_settings.json`
+- **macOS**: `~/Library/Application Support/Antigravity/admin_settings.json`
 - **Windows**: `%PROGRAMDATA%\Antigravity\admin_settings.json`
-- *(Or override the path via `ANTIGRAVITY_ADMIN_SETTINGS_PATH`)*
+
+`agy` 1.5.x reads that fixed path only: `ANTIGRAVITY_ADMIN_SETTINGS_PATH`
+(the copy the backend writes per provider) is not consulted, so declare the
+models your provider serves here. The backend logs a warning listing the
+catalogue ids it cannot find in this file, because AGY then falls back to its
+32k context / 4k output defaults.
 
 **Example `admin_settings.json`:**
 
