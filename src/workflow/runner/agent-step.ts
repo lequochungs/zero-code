@@ -6,7 +6,6 @@ import type { AgentNode } from "../core/types.ts";
 import { AcpClient, type AcpPermissionOption } from "./acp/client.ts";
 import { registeredProvider } from "./provider-registry.ts";
 import { resolveAcpProvider } from "./acp/providers.ts";
-import { engineModel } from "../core/engine-model.ts";
 import type { ActionContext } from "./connectors/types.ts";
 import { resolveCuaMcpServer } from "./cua/container.ts";
 
@@ -131,27 +130,24 @@ export async function executeAgentStep(
       },
     });
 
+    // AGY brings its own catalogue, so only the node's own selection applies.
     const desired =
-      node.model || registeredProvider(node.llm_provider)?.default_model;
+      node.model ||
+      (provider.id === "agy"
+        ? undefined
+        : registeredProvider(node.llm_provider)?.default_model);
     if (desired) {
-      const { model: desiredModel, level: stepThoughtLevel } = engineModel(
-        provider.id,
-        desired,
-      );
+      // Use the id exactly as advertised by the engine; nothing is folded.
       const target =
         client.modelOptions.find(
-          (m) => m.modelId === desiredModel || m.name === desiredModel,
+          (m) => m.modelId === desired || m.name === desired,
         )?.modelId ??
         client.configOptions
           .find((o) => o.id === "model")
-          ?.options.find(
-            (o) => o.value === desiredModel || o.name === desiredModel,
-          )?.value ??
-        desiredModel;
+          ?.options.find((o) => o.value === desired || o.name === desired)
+          ?.value ??
+        desired;
       await client.setConfigOption("model", target);
-      if (stepThoughtLevel) {
-        await client.setConfigOption("thought_level", stepThoughtLevel);
-      }
     }
     const { stopReason } = await client.prompt(renderedPrompt);
     const summary = summarise(text) || `Agent turn finished (${stopReason})`;

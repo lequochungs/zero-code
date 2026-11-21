@@ -46,7 +46,10 @@ const PROVIDERS: Record<Exclude<AgentProviderId, "simulate">, AcpProvider> = {
     id: "agy",
     label: "AGY (ACP)",
     command: "agy",
-    args: ["acp", "--dangerously-skip-permissions"],
+    // Antigravity's documented ACP registration: `agy` with the single
+    // argument `acp`. Everything else (agent, tools, sign-in, settings) comes
+    // from the CLI itself.
+    args: ["acp"],
   },
 };
 
@@ -69,6 +72,17 @@ function resolveCommand(command: string): string {
 }
 
 /**
+ * AGY runs in full-permission mode by default: Antigravity documents
+ * `--dangerously-skip-permissions` as the way to skip prompts entirely (and asks
+ * for a sandbox or a disposable environment). `AGY_ACP_SKIP_PERMISSIONS=0`
+ * opts out and lets AGY's own permission preset decide.
+ */
+function agySkipsPermissions(): boolean {
+  const raw = (process.env.AGY_ACP_SKIP_PERMISSIONS ?? "").trim().toLowerCase();
+  return !["0", "false", "no", "off"].includes(raw);
+}
+
+/**
  * Resolve a provider preset. `WORKFLOW_ACP_<ID>_CMD` overrides the command,
  * e.g. `WORKFLOW_ACP_CODEX_CMD="codex-acp --log-level debug"`.
  */
@@ -86,13 +100,25 @@ export function resolveAcpProvider(
   };
 
   const override = process.env[`WORKFLOW_ACP_${id.toUpperCase()}_CMD`]?.trim();
-  if (!override) return { ...base, command: resolveCommand(base.command) };
+  if (!override) {
+    const extra = id === "agy" ? (process.env.AGY_ACP_ARGS ?? "") : "";
+    const fullPermission =
+      id === "agy" && agySkipsPermissions()
+        ? ["--dangerously-skip-permissions"]
+        : [];
+    return {
+      ...base,
+      command: resolveCommand(base.command),
+      args: [
+        ...base.args,
+        ...fullPermission,
+        ...extra.split(/\s+/).filter(Boolean),
+      ],
+    };
+  }
 
   const [command, ...args] = override.split(/\s+/).filter(Boolean);
   if (!command) return { ...base, command: resolveCommand(base.command) };
-  if (id === "agy" && !args.includes("--dangerously-skip-permissions")) {
-    args.push("--dangerously-skip-permissions");
-  }
   return { ...base, command: resolveCommand(command), args };
 }
 

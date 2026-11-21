@@ -209,55 +209,6 @@ impl ProviderRegistry {
         })
     }
 }
-/// AGY serves every Gemini Flash level from one `gemini-3.8-flash` model and
-/// takes the level from `thought_level`, while the app catalogue names the
-/// level inside the id. The folded id is accepted as an alias of the concrete
-/// catalogue entry it stands for.
-fn agy_gemini_flash_alias<'a>(models: &'a [Model], selected: &'a str) -> Option<&'a str> {
-    if selected != "gemini-3.8-flash" {
-        return None;
-    }
-    models
-        .iter()
-        .find(|model| model.id.starts_with("gemini-3.8-flash"))
-        .map(|model| model.id.as_str())
-}
-
-/// AGY 1.5.x reads model metadata from one fixed file per platform and does
-/// not honour `ANTIGRAVITY_ADMIN_SETTINGS_PATH`, so a per-provider copy never
-/// reaches the adapter. Models it does not know there fall back to a 32k
-/// context / 4k output default.
-fn agy_admin_settings_path() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join("Library/Application Support/Antigravity/admin_settings.json")
-        })
-    } else if cfg!(windows) {
-        env::var_os("PROGRAMDATA").map(|dir| {
-            PathBuf::from(dir)
-                .join("Antigravity")
-                .join("admin_settings.json")
-        })
-    } else {
-        Some(PathBuf::from("/etc/antigravity/admin_settings.json"))
-    }
-}
-
-/// Model ids the adapter will find in its own admin settings file.
-fn agy_declared_models(path: &Path) -> Option<HashSet<String>> {
-    let raw = fs::read(path).ok()?;
-    let parsed: Value = serde_json::from_slice(&raw).ok()?;
-    Some(
-        parsed
-            .pointer("/models/list")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter_map(|model| model.get("modelId").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect(),
-    )
-}
-
 impl Provider {
     pub fn instructions_for_model(&self, model: &str) -> Option<&str> {
         self.catalog
@@ -339,81 +290,27 @@ impl Provider {
         engine: &str,
         model: Option<&str>,
     ) -> Result<HashMap<String, String>, String> {
+        // AGY owns its configuration, credentials and model catalogue: zero-code
+        // is only the UI in front of it. Nothing is injected here — no admin
+        // settings file, no gateway overrides and no prompt.
+        if engine == "agy" {
+            return Ok(HashMap::new());
+        }
         let mut vars = HashMap::new();
         let key = self.key()?;
         let selected = model
             .filter(|m| !m.is_empty())
             .unwrap_or(&self.default_model);
-        let concrete = if engine == "agy" {
-            agy_gemini_flash_alias(&self.models, selected)
-        } else {
-            None
-        };
-        if concrete.is_none() && !self.models.iter().any(|m| m.id == selected) {
+        if !self.models.iter().any(|m| m.id == selected) {
             return Err(format!(
                 "Model {selected} is not in {} catalog; sync models first",
                 self.name
             ));
         }
-        // A tier must name a concrete catalogue entry, never the folded alias.
-        let selected_model = concrete.unwrap_or(selected);
         let dir = data_dir.join("provider-runtime").join(&self.id);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let dir = fs::canonicalize(dir).map_err(|e| e.to_string())?;
-        if engine == "agy" {
-            let models = self.models.iter().map(|m| {
-                let context = m.context_window.ok_or_else(|| format!("{} lacks context_window; AGY requires explicit token limits",m.id))?;
-                let output = m.max_output_tokens.ok_or_else(|| format!("{} lacks max_output_tokens; AGY requires explicit token limits",m.id))?;
-                // Leave room for input even when the catalog's maximum completion is as large as its context.
-                Ok(json!({"modelId":m.id,"displayName":m.name,"maxTokens":context,"maxOutputTokens":output.min(context / 4),"supportsThinking":!m.reasoning_levels.is_empty(),"supportsImages":m.supports_images}))
-            }).collect::<Result<Vec<_>,String>>()?;
-            let path = dir.join("admin_settings.json");
-            private_write(
-                &path,
-                &serde_json::to_vec(&json!({"models":{"list":models}})).unwrap(),
-            )?;
-            // Keep the copy for adapters that honour the override, but AGY
-            // itself only reads its system file; say so when the catalogue is
-            // missing there, because unknown models get 32k/4k defaults.
-            if let Some(system) = agy_admin_settings_path() {
-                if let Some(declared) = agy_declared_models(&system) {
-                    let missing: Vec<&str> = self
-                        .models
-                        .iter()
-                        .map(|m| m.id.as_str())
-                        .filter(|id| !declared.contains(*id))
-                        .collect();
-                    if !missing.is_empty() {
-                        eprintln!(
-                            "[zero-code-rust] AGY reads {}; these models are not declared there, so AGY falls back to 32k context / 4k output: {}",
-                            system.display(),
-                            missing.join(", ")
-                        );
-                    }
-                }
-            }
-            vars.insert(
-                "ANTIGRAVITY_ADMIN_SETTINGS_PATH".into(),
-                path.to_string_lossy().into(),
-            );
-            vars.insert(
-                "AGY_LLM_GATEWAY_URL".into(),
-                self.base_url.trim_end_matches("/v1").into(),
-            );
-            vars.insert("AGY_LLM_GATEWAY_WIRE_PROTOCOL".into(), "openai".into());
-            vars.insert("AGY_LLM_GATEWAY_API_KEY".into(), key);
-            let mut gateway_models = self.models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
-            if concrete.is_some() {
-                gateway_models.push("gemini-3.8-flash".into());
-            }
-            vars.insert("AGY_LLM_GATEWAY_MODELS".into(), gateway_models.join(","));
-            for tier in ["PRO", "FLASH", "FLASH_LITE"] {
-                vars.insert(
-                    format!("AGY_LLM_GATEWAY_TIER_{tier}"),
-                    selected_model.into(),
-                );
-            }
-        } else {
+        {
             // An app-owned Codex home preserves our sessions across restarts without modifying ~/.codex.
             let home = dir.join("codex");
             fs::create_dir_all(&home).map_err(|e| e.to_string())?;
@@ -852,11 +749,9 @@ mod tests {
             catalog: raw,
         };
         let codex = p.engine_env(&dir, "codex", None).unwrap();
+        // AGY keeps its own configuration: the app hands it nothing at all.
         let agy = p.engine_env(&dir, "agy", None).unwrap();
-        assert_eq!(codex["ZC_PROVIDER_API_KEY"], agy["AGY_LLM_GATEWAY_API_KEY"]);
-        assert!(!agy.contains_key("CODEX_CONFIG"));
-        assert!(!agy.contains_key("CODEX_HOME"));
-        assert!(!agy.contains_key("ZC_PROVIDER_API_KEY"));
+        assert!(agy.is_empty());
         let config: Value = serde_json::from_str(&codex["CODEX_CONFIG"]).unwrap();
         assert_eq!(config["web_search"], "disabled");
         assert!(!codex["CODEX_CONFIG"].contains("test-secret"));
@@ -884,24 +779,15 @@ mod tests {
             instructions_path,
             gemini_config["model_instructions_file"].as_str().unwrap()
         );
-        let admin: Value =
-            serde_json::from_slice(&fs::read(&agy["ANTIGRAVITY_ADMIN_SETTINGS_PATH"]).unwrap())
-                .unwrap();
-        assert_eq!(admin["models"]["list"][0]["maxTokens"], 500000);
-        assert_eq!(admin["models"]["list"][0]["maxOutputTokens"], 125000);
         assert_eq!(p.models[0].max_output_tokens, Some(128000));
-        let mut missing = p.clone();
-        missing.models[0].max_output_tokens = None;
-        assert!(missing.engine_env(&dir, "agy", None).is_err());
         assert!(p.engine_env(&dir, "codex", Some("unknown")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
-    fn agy_accepts_the_folded_gemini_flash_id_and_codex_keeps_the_exact_one() {
+    fn agy_ignores_the_app_catalogue_entirely() {
         let dir = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let raw = json!({"models":[
-            {"slug":"gemini-3.8-flash-medium","display_name":"Gemini 3.8 Flash (Medium)","context_window":1048576,"max_output_tokens":65536},
-            {"slug":"gemini-3.8-flash-high","display_name":"Gemini 3.8 Flash (High)","context_window":1048576,"max_output_tokens":65536}
+            {"slug":"gemini-3.8-flash-medium","display_name":"Gemini 3.8 Flash (Medium)","context_window":1048576,"max_output_tokens":65536}
         ]});
         let p = Provider {
             id: "paws".into(),
@@ -915,17 +801,12 @@ mod tests {
             catalog: raw,
         };
 
-        let agy = p.engine_env(&dir, "agy", Some("gemini-3.8-flash")).unwrap();
-        let gateway = agy.get("AGY_LLM_GATEWAY_MODELS").unwrap();
-        assert!(gateway.split(',').any(|id| id == "gemini-3.8-flash"));
-        assert_eq!(agy["AGY_LLM_GATEWAY_TIER_PRO"], "gemini-3.8-flash-medium");
-
-        let codex = p
-            .engine_env(&dir, "codex", Some("gemini-3.8-flash-medium"))
+        // Nothing reaches AGY: no admin settings, no gateway, no credentials.
+        let agy = p
+            .engine_env(&dir, "agy", Some("gemini-3.8-flash-medium"))
             .unwrap();
-        let codex_config: Value = serde_json::from_str(&codex["CODEX_CONFIG"]).unwrap();
-        assert_eq!(codex_config["model"], "gemini-3.8-flash-medium");
-        fs::remove_dir_all(dir).unwrap();
+        assert!(agy.is_empty());
+        assert!(!dir.join("provider-runtime").join("paws").exists());
     }
 
     #[test]

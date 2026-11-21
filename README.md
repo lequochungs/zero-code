@@ -456,15 +456,11 @@ All configuration is handled through environment variables:
 | `WORKSPACES_FILE`             | `./.zero-code/workspaces.json`                | Workspace registry JSON file path                             |
 | `ZC_WORKSPACE_ROOT`           | unset                                         | Default root directory for creating or resolving workspaces   |
 | `WORKFLOW_ACP_CODEX_CMD`      | `npx -y @agentclientprotocol/codex-acp@2.5.0` | Command to launch the Codex ACP adapter                       |
-| `WORKFLOW_ACP_AGY_CMD`        | `agy acp`                                     | Command to launch the AGY ACP adapter                         |
+| `WORKFLOW_ACP_AGY_CMD`        | `agy acp`                                     | Command to launch the AGY ACP adapter (replaces the command line) |
+| `AGY_ACP_ARGS`                | unset                                         | Extra `agy acp` flags, e.g. `--sandbox` or `--disable-telemetry` |
+| `AGY_ACP_SKIP_PERMISSIONS`    | `1`                                           | `0` stops passing `--dangerously-skip-permissions` (AGY asks again) |
 | `ZC_MAX_AGENT_SESSIONS`       | unset (unlimited)                             | Optional per-server cap on concurrent live agent conversations |
-| `AGY_LLM_GATEWAY_URL`         | unset                                         | Custom LLM Gateway URL for AGY (e.g. `http://127.0.0.1:18877`) |
-| `AGY_LLM_GATEWAY_WIRE_PROTOCOL` | unset                                       | Wire protocol for AGY gateway (e.g. `openai`)                 |
-| `AGY_LLM_GATEWAY_API_KEY`     | unset                                         | API key for AGY gateway authorization                         |
-| `AGY_LLM_GATEWAY_MODELS`      | unset                                         | Comma-separated model IDs advertised by AGY gateway           |
-| `AGY_LLM_GATEWAY_TIER_PRO`    | unset                                         | Pro tier model ID fallback for AGY                            |
-| `AGY_LLM_GATEWAY_TIER_FLASH`  | unset                                         | Flash tier model ID fallback for AGY                          |
-| `AGY_LLM_GATEWAY_TIER_FLASH_LITE` | unset                                     | Flash-Lite tier model ID fallback for AGY                     |
+| `AGY_*`, `ANTIGRAVITY_*`      | unset                                         | Owned by `agy`; zero-code sets none and strips them from the adapter |
 | `INITIAL_AGENT_MODE`          | `agent-full-access`                           | Default permission preset for ACP agent sessions              |
 | `WORKFLOW_AGENT_AUTO_APPROVE` | unset                                         | Set to `1` to auto-approve tool permissions in headless runs  |
 | `WORKFLOW_AGENT_SIMULATE`     | unset                                         | Set to `1` to mock agent responses deterministically offline  |
@@ -510,14 +506,13 @@ live under `$ZC_DATA_DIR/provider-runtime/<provider-id>/`:
   configuration. Web search is disabled because compatible providers need not
   implement OpenAI-hosted tools. App-owned Codex sessions stay separate from
   personal Codex sessions. Older conversations continue using their native engine configuration.
-- AGY gets its gateway environment variables plus a per-provider
-  `admin_settings.json`. It requires explicit `context_window` and
-  `max_output_tokens` in the catalog; missing limits produce an actionable
-  error. Its runtime output budget is capped at a quarter of context; the
-  catalog's declared maximum stays intact. `agy` 1.5.x ignores
-  `ANTIGRAVITY_ADMIN_SETTINGS_PATH` and only reads its own system file, so the
-  backend logs the models missing from that file instead of pretending the
-  per-provider copy is in effect.
+- AGY is deliberately left alone: zero-code writes no `admin_settings.json`,
+  sets no `AGY_LLM_GATEWAY_*` variables, strips `AGY_*`/`ANTIGRAVITY_*` from the
+  adapter's environment, and never rewrites the model ids it reports. The chat picker lists exactly what `agy` answers in `session/new`,
+  and the app only carries your selection back through
+  `session/set_config_option`. Configure AGY's credentials, gateway and model
+  metadata the same way you would for the `agy` CLI (see
+  [Antigravity (AGY)](#antigravity-agy-provider)).
 - Workflow LLM nodes call `/chat/completions` directly with the same credentials.
   Failures and truncated/invalid JSON output fail the step instead of generating
   a placeholder response. The default completion budget is capped at 8,192 tokens.
@@ -567,22 +562,60 @@ or via `INITIAL_AGENT_MODE`:
 - `agent`: Delegates tool execution validation to the model guardian reviewer.
 - `agent-full-access`: Fully autonomous execution without confirmation prompts.
 
-### Antigravity (AGY) Provider & Custom Model Gateway
+### Antigravity (AGY) Provider
 
-Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the server launches `agy acp --dangerously-skip-permissions` over stdio (`WORKFLOW_ACP_AGY_CMD`). This is AGY's Turbo-equivalent behavior: tool calls run without approval prompts. The flag is also appended to custom AGY commands. Codex defaults to `agent-full-access`. These defaults take effect when an engine starts; restart the backend to replace an already-running engine.
+Zero Code supports Antigravity (`agy`) as an ACP provider alongside Codex. When
+an agent node defines `provider = "agy"` (or `agy` is selected in `/chat`), the
+server launches exactly the registration Antigravity documents for ACP clients —
+`agy` with the single argument `acp`, in the workspace directory — and talks ACP
+over stdio. Codex defaults to `agent-full-access`; AGY keeps its own preset,
+because its permission rules and preset live in Antigravity's settings.
+`WORKFLOW_ACP_AGY_CMD` replaces the command line entirely, and `AGY_ACP_ARGS`
+appends extra flags (for example `--sandbox`).
+
+AGY runs in **full-permission mode** by default: the adapter is started with
+`--dangerously-skip-permissions`, Antigravity's documented way to skip prompts
+entirely, so tool calls and edits never pause for approval (the chat settings
+pill shows "Full permission"). Antigravity's docs ask for a sandbox or a
+disposable environment when that flag is used; on your own machine that is the
+same trade-off you make with the CLI's Turbo preset, and AGY's own
+`toolPermission: "always-proceed"` in `settings.json` has the same effect.
+
+Set `AGY_ACP_SKIP_PERMISSIONS=0` to opt out: AGY then follows its own permission
+preset, requests reach the UI, and a turn pauses until you answer — exactly like
+the CLI. Headless workflow steps have no UI to answer with, so they need
+`WORKFLOW_AGENT_AUTO_APPROVE=1` (our equivalent of clicking Allow) whenever
+approvals are enabled; otherwise the request is denied and the step fails with
+the agent's own error.
+
+`initialize` identifies the client honestly (`zero-code-rust`) and sends an
+empty capability set to AGY. The JetBrains Air session-index capability is a
+`codex-acp` extension and is only declared to Codex. Antigravity scopes some
+model availability to specific editor clients, and claiming to be one of them
+would be impersonation — the picker simply lists what AGY offers this client.
+
+For AGY, zero-code is only the UI: it starts the adapter, renders the models
+and settings `agy` reports, forwards your picks, shows the transcript, and
+stores the conversation. It does not inject prompts, system instructions,
+admin-settings files or gateway overrides, and it removes every `AGY_*` /
+`ANTIGRAVITY_*` variable from the adapter's environment, so a backend started
+from a shell that exported them still runs the same AGY the CLI would. Everything AGY needs (login,
+gateway, model metadata) must therefore be configured for the `agy` CLI
+itself, exactly as described below.
 
 #### Model ids per engine
 
-The app catalogue names each Gemini Flash reasoning level as its own model
-(`gemini-3.8-flash-medium`, `gemini-3.8-flash-high`). AGY exposes a single
-`gemini-3.8-flash` model and takes the level from `thought_level`, so selecting
-AGY folds the id to `gemini-3.8-flash` and sends the level separately; the
-model picker shows one entry with a Reasoning chip. Codex has no such option,
-so it receives the catalogue id verbatim.
+Every engine owns its own catalogue, and the picker shows exactly that list.
+AGY answers `session/new` with its available models (for example
+`gemini-3.8-flash`) plus a `thought_level` option, and both values are sent back
+verbatim through `session/set_config_option`. Codex receives the app
+catalogue's ids verbatim as well when an app-owned provider is configured.
+Nothing folds one engine's id into another's.
 
-#### 1. Environment Variables (`.env`)
+#### 1. Environment Variables (AGY's own)
 
-Configure the connection to your custom LLM gateway:
+Set these in the environment that runs `agy` (for example in the backend
+service's `.env`). zero-code never sets or overrides them:
 
 ```bash
 # Command to run AGY ACP adapter (must be on PATH)
@@ -615,11 +648,11 @@ AGY_LLM_GATEWAY_TIER_FLASH_LITE="deepseek-v4.1-flash"
 - **macOS**: `~/Library/Application Support/Antigravity/admin_settings.json`
 - **Windows**: `%PROGRAMDATA%\Antigravity\admin_settings.json`
 
-`agy` 1.5.x reads that fixed path only: `ANTIGRAVITY_ADMIN_SETTINGS_PATH`
-(the copy the backend writes per provider) is not consulted, so declare the
-models your provider serves here. The backend logs a warning listing the
-catalogue ids it cannot find in this file, because AGY then falls back to its
-32k context / 4k output defaults.
+`agy` reads that fixed path; `ANTIGRAVITY_ADMIN_SETTINGS_PATH` is not
+consulted by 1.5.x. Declare every model your provider serves here with explicit
+limits, otherwise AGY falls back to its 32k context / 4k output defaults. The
+model picker only ever shows the models AGY reports, so a model missing from
+this file simply never appears there.
 
 **Example `admin_settings.json`:**
 

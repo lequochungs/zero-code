@@ -126,6 +126,7 @@ pub async fn spawn<U, P, E>(
     args: &[String],
     cwd: &str,
     extra_env: &HashMap<String, String>,
+    strip_env: &[String],
     hooks: Hooks<U, P, E>,
 ) -> Result<SdkClient, String>
 where
@@ -133,9 +134,17 @@ where
     P: Fn(Value, Responder<Value>) + Send + Sync + 'static,
     E: Fn(String) + Send + Sync + 'static,
 {
+    // Say which adapter actually starts. Codex chats and AGY chats share this
+    // pool, and "a codex-acp process is running" is otherwise easy to
+    // misread as the AGY session spawning Codex.
+    eprintln!(
+        "[zero-code-rust] spawning {} {}",
+        command,
+        args.join(" ")
+    );
     let mut config = AcpAgentConfig::new("/bin/sh")
         .arg("-c")
-        .arg(launch_script(command, args, cwd));
+        .arg(launch_script(command, args, cwd, strip_env));
     for (name, value) in extra_env {
         config = config.env(name.clone(), value.clone());
     }
@@ -239,13 +248,31 @@ where
     Ok(client)
 }
 
-/// `sh -c 'cd <cwd> && exec <command> …'`.
+/// `sh -c 'cd <cwd> && exec env -u … <command> …'`.
 ///
 /// The SDK launches the process without a working directory, and an agent must
 /// run inside the workspace. `exec` keeps the process group intact, so the
 /// SDK's SIGTERM/SIGKILL still reaches the real agent instead of a wrapper.
-fn launch_script(command: &str, args: &[String], cwd: &str) -> String {
-    let mut line = format!("cd {} && exec {}", shell_quote(cwd), shell_quote(command));
+///
+/// `env -u` drops variables the host shell exported. The SDK can only add
+/// environment variables, and an adapter that owns its own configuration must
+/// not inherit an operator's leftovers.
+fn launch_script(
+    command: &str,
+    args: &[String],
+    cwd: &str,
+    strip_env: &[String],
+) -> String {
+    let mut line = format!("cd {} && exec ", shell_quote(cwd));
+    if !strip_env.is_empty() {
+        line.push_str("env");
+        for name in strip_env {
+            line.push_str(" -u ");
+            line.push_str(&shell_quote(name));
+        }
+        line.push(' ');
+    }
+    line.push_str(&shell_quote(command));
     for arg in args {
         line.push(' ');
         line.push_str(&shell_quote(arg));
@@ -295,10 +322,29 @@ mod tests {
                 "@agentclientprotocol/codex-acp@2.5.0".to_string(),
             ],
             "/home/kunio/work space",
+            &[],
         );
         assert_eq!(
             script,
             "cd '/home/kunio/work space' && exec npx -y @agentclientprotocol/codex-acp@2.5.0"
+        );
+    }
+
+    #[test]
+    fn stripped_variables_never_reach_the_child() {
+        let script = launch_script(
+            "agy",
+            &["acp".to_string()],
+            "/tmp/ws",
+            &[
+                "AGY_LLM_GATEWAY_URL".to_string(),
+                "ANTIGRAVITY_ADMIN_SETTINGS_PATH".to_string(),
+            ],
+        );
+        assert_eq!(
+            script,
+            "cd /tmp/ws && exec env -u AGY_LLM_GATEWAY_URL \
+             -u ANTIGRAVITY_ADMIN_SETTINGS_PATH agy acp"
         );
     }
 }

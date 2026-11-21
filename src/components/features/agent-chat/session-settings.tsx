@@ -5,7 +5,6 @@ import type {
   AgentModelOption,
 } from "#/workflow/core/agent-protocol";
 import { cn } from "#/utils/utils";
-import { engineModel } from "#/workflow/core/engine-model";
 
 export interface SessionSettingsProps {
   /** Settings the agent advertised for this session. */
@@ -18,9 +17,8 @@ export interface SessionSettingsProps {
   loading?: boolean;
   /** Active provider id (e.g. "codex", "agy"). */
   provider?: string;
-  modelChoices?: { value: string; name: string; description?: string }[];
-  modelSelection?: string;
-  modelLabel?: string;
+  /** True when the engine approves tool requests without asking. */
+  autoApprove?: boolean;
   onChange: (configId: string, value: string) => void;
   /** Forget a value the new model no longer supports. */
   onClear: (configId: string) => void;
@@ -129,8 +127,8 @@ function labelFor(
  * searchable list, another picks the model. No nested selects — the list is
  * the control, and picking writes through to the live session immediately.
  *
- * Choices come from the app-managed provider catalogue or the agent's ACP
- * `configOptions`, so this stays in step with the active engine.
+ * Choices are the agent's own ACP `configOptions`, so the picker always shows
+ * what the active engine reports: no app-side model list is used here.
  */
 export function SessionSettings({
   options,
@@ -138,9 +136,7 @@ export function SessionSettings({
   models: catalog = [],
   loading = false,
   provider,
-  modelChoices,
-  modelSelection,
-  modelLabel,
+  autoApprove = false,
   onChange,
   onClear,
 }: SessionSettingsProps) {
@@ -154,28 +150,31 @@ export function SessionSettings({
   const modelOption = options.find(isModel);
   const effortOption = options.find(isEffort);
   const modeOption = options.find(isMode);
-  const models = modelChoices ?? modelOption?.options ?? [];
+  const models = modelOption?.options ?? [];
   const currentModel = modelOption ? selected(modelOption, config) : "";
-  const pickerModel = modelSelection ?? currentModel;
   const currentEffort = effortOption ? selected(effortOption, config) : "";
   const currentMode = modeOption ? selected(modeOption, config) : "";
-  // AGY starts with --dangerously-skip-permissions. Its ACP catalogue still
-  // says "Default", even though permission checks are disabled process-wide.
-  const agyTurbo = provider === "agy";
-  const modeLabel = agyTurbo ? "Turbo" : labelFor(modeOption, config);
+  // The approval preset is whatever the engine reports; the app never forces
+  // one, so this label stays truthful.
+  const modeLabel = labelFor(modeOption, config);
   const modeDescription =
     modeOption?.options.find((choice) => choice.value === currentMode)
       ?.description ??
     modeOption?.description ??
     "";
 
-  // Not every model can be tuned: claude/gemini ship with a fixed level and
-  // the agent removes `reasoning_effort` entirely, deepseek only offers
-  // low/high/max. The catalogue lists the real pairs, so use it.
+  // The engine's own option is the source of truth. The catalogue only narrows
+  // it to the levels the picked model actually exposes (claude/gemini ship a
+  // fixed level and drop the option entirely, deepseek only offers low/high/max).
+  const advertised = effortOption?.options.map((choice) => choice.value) ?? [];
+  const derived = catalog.length > 0 ? effortsFor(catalog, currentModel) : [];
+  const narrowed = advertised.filter((level) => derived.includes(level));
   const efforts =
-    catalog.length > 0
-      ? effortsFor(catalog, currentModel)
-      : (effortOption?.options.map((choice) => choice.value) ?? []);
+    advertised.length === 0
+      ? derived
+      : narrowed.length > 0
+        ? narrowed
+        : advertised;
   const reasoningAvailable = efforts.length > 0;
   const effortId =
     effortOption?.id ??
@@ -186,8 +185,8 @@ export function SessionSettings({
 
   // Keep the latest values reachable when the panel opens, without making the
   // open effect re-run on every streamed config update.
-  const latest = useRef({ models, currentModel: pickerModel });
-  latest.current = { models, currentModel: pickerModel };
+  const latest = useRef({ models, currentModel });
+  latest.current = { models, currentModel };
 
   const needle = query.trim().toLowerCase();
   const visible = needle
@@ -241,16 +240,11 @@ export function SessionSettings({
   }, [open]);
 
   const pick = (value: string) => {
-    const folded = engineModel(provider ?? "", value);
-    const modelValue = folded.model;
-    if (!modelValue || !modelOption) return;
-    onChange(modelOption.id, modelValue);
-    if (folded.level) {
-      // AGY reads the level from the model id, so carry it to its own option.
-      onChange(effortId, folded.level);
-      return;
-    }
-    const next = catalog.length > 0 ? effortsFor(catalog, modelValue) : [];
+    // The choice is exactly what the engine advertised, so it goes through
+    // untouched: no folding, no rewriting into another id.
+    if (!value || !modelOption) return;
+    onChange(modelOption.id, value);
+    const next = catalog.length > 0 ? effortsFor(catalog, value) : [];
     if (catalog.length === 0) return;
     if (next.length === 0) {
       // Fixed-level model: drop the stale effort instead of sending it.
@@ -298,7 +292,7 @@ export function SessionSettings({
     );
   }
 
-  const modelName = modelLabel ?? labelFor(modelOption, config);
+  const modelName = labelFor(modelOption, config);
 
   return (
     <div ref={containerRef} className="relative min-w-0 max-w-52 flex-1">
@@ -333,14 +327,18 @@ export function SessionSettings({
           aria-label="Agent settings"
           className="absolute bottom-full left-0 z-40 mb-2 w-80 max-w-[calc(100vw-5rem)] overflow-hidden rounded-xl border border-neutral-800 bg-neutral-950 shadow-2xl"
         >
-          {agyTurbo ? (
+          {autoApprove ? (
             <div className="border-b border-neutral-800/80 px-2.5 py-2">
-              <p className="text-[10px] font-semibold text-amber-300">Turbo</p>
+              <p className="text-[10px] font-semibold text-amber-300">
+                Full permission
+              </p>
               <p className="mt-1.5 text-[10px] leading-snug text-neutral-500">
-                Tools run without approval prompts.
+                Tool requests are approved without asking. Set
+                AGY_ACP_SKIP_PERMISSIONS=0 to review them instead.
               </p>
             </div>
-          ) : modeOption ? (
+          ) : null}
+          {modeOption ? (
             <div className="border-b border-neutral-800/80 px-2.5 py-2">
               <p className="mb-1.5 text-[10px] font-semibold tracking-wide text-neutral-500 uppercase">
                 Permissions
@@ -413,7 +411,7 @@ export function SessionSettings({
                   </p>
                 ) : (
                   visible.map((choice, index) => {
-                    const isCurrent = choice.value === pickerModel;
+                    const isCurrent = choice.value === currentModel;
                     return (
                       <button
                         key={choice.value}

@@ -259,6 +259,24 @@ interface AcpConnection {
  * Lifecycle: spawn → initialize → session/new | session/load →
  * N × session/prompt → close.
  */
+/**
+ * The environment an adapter starts with.
+ *
+ * AGY reads its gateway and admin-settings paths from `AGY_*`/`ANTIGRAVITY_*`.
+ * A runner started from a shell that exported them would quietly drive a
+ * different AGY, so they are dropped and AGY starts from its own configuration,
+ * exactly like the CLI.
+ */
+function childEnv(provider: AcpProvider): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...provider.env };
+  if (provider.id !== "agy") return env;
+  for (const name of Object.keys(env)) {
+    if (name.startsWith("AGY_") || name.startsWith("ANTIGRAVITY_"))
+      delete env[name];
+  }
+  return env;
+}
+
 export class AcpClient {
   readonly sessionId: string;
 
@@ -411,7 +429,7 @@ export class AcpClient {
 
     const child = spawner(options.provider.command, options.provider.args, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.provider.env },
+      env: childEnv(options.provider),
       stdio: ["pipe", "pipe", "pipe"],
     });
 

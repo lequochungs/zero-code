@@ -41,28 +41,11 @@ fn catalog_cache() -> &'static Mutex<HashMap<String, (Instant, serde_json::Value
     CATALOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// AGY's ACP catalogue exposes one `gemini-3.8-flash` model whose reasoning
-/// level travels in `thought_level`, while the Paws catalogue lists each level
-/// as its own model id. Codex takes the ids verbatim, so only AGY folds them.
-fn agy_model_split(model: &str) -> Option<(&'static str, &'static str)> {
-    match model {
-        "gemini-3.8-flash-medium" => Some(("gemini-3.8-flash", "medium")),
-        "gemini-3.8-flash-high" => Some(("gemini-3.8-flash", "high")),
-        _ => None,
-    }
-}
-
-/// The model id an engine actually accepts for a catalogue entry.
-fn engine_model_id<'a>(engine: &str, model: &'a str) -> &'a str {
-    if engine == "agy" {
-        agy_model_split(model).map(|(id, _)| id).unwrap_or(model)
-    } else {
-        model
-    }
-}
-
+/// Model picker for an app-owned OpenAI-compatible provider behind Codex.
+///
+/// AGY never takes this path: its models are whatever its own ACP session
+/// advertises, so the app catalogue would only get in the way of the engine.
 fn provider_catalog_payload(
-    engine: &str,
     provider: &crate::providers::Provider,
 ) -> Result<serde_json::Value, String> {
     if provider.models.is_empty() {
@@ -79,19 +62,13 @@ fn provider_catalog_payload(
         ));
     }
 
-    let mut seen = Vec::new();
     let choices = provider
         .models
         .iter()
-        .filter_map(|model| {
-            let id = engine_model_id(engine, &model.id);
-            if seen.contains(&id) {
-                return None;
-            }
-            seen.push(id);
+        .map(|model| {
             let mut choice = serde_json::json!({
-                "value": id,
-                "name": if id == model.id { model.name.as_str() } else { "Gemini 3.8 Flash" },
+                "value": model.id,
+                "name": model.name,
             });
             if let Some(context) = model.context_window {
                 let description = match model.max_output_tokens {
@@ -104,7 +81,7 @@ fn provider_catalog_payload(
                 };
                 choice["description"] = serde_json::Value::String(description);
             }
-            Some(choice)
+            choice
         })
         .collect::<Vec<_>>();
 
@@ -114,7 +91,7 @@ fn provider_catalog_payload(
         "description": "Model supplied by the app-managed provider catalog",
         "category": "model",
         "type": "select",
-        "currentValue": engine_model_id(engine, &provider.default_model),
+        "currentValue": provider.default_model,
         "options": choices,
     })];
 
@@ -123,31 +100,10 @@ fn provider_catalog_payload(
         .iter()
         .find(|model| model.id == provider.default_model)
         .expect("default model was validated above");
-    // `gemini-3.8-flash` folds its level into the model id, so AGY only learns
-    // the level from `thought_level`; advertise the levels the adapter accepts.
-    let folded_level = if engine == "agy" {
-        agy_model_split(&provider.default_model).map(|(_, level)| level)
-    } else {
-        None
-    };
-    let agy_has_gemini = engine == "agy"
-        && provider
-            .models
-            .iter()
-            .any(|model| agy_model_split(&model.id).is_some());
-
-    if !default.reasoning_levels.is_empty() || agy_has_gemini {
-        let effort_id = if engine == "agy" {
-            "thought_level"
-        } else {
-            "reasoning_effort"
-        };
-        let preferred = folded_level
-            .or_else(|| {
-                ["high", "medium", "low", "xhigh", "max", "ultra", "none"]
-                    .into_iter()
-                    .find(|level| default.reasoning_levels.iter().any(|v| v == level))
-            })
+    if !default.reasoning_levels.is_empty() {
+        let preferred = ["high", "medium", "low", "xhigh", "max", "ultra", "none"]
+            .into_iter()
+            .find(|level| default.reasoning_levels.iter().any(|v| v == level))
             .unwrap_or_else(|| {
                 default
                     .reasoning_levels
@@ -160,11 +116,10 @@ fn provider_catalog_payload(
         ]
         .into_iter()
         .filter(|level| {
-            (agy_has_gemini && (*level == "medium" || *level == "high"))
-                || provider
-                    .models
-                    .iter()
-                    .any(|model| model.reasoning_levels.iter().any(|value| value == *level))
+            provider
+                .models
+                .iter()
+                .any(|model| model.reasoning_levels.iter().any(|value| value == *level))
         })
         .map(str::to_string)
         .collect::<Vec<_>>();
@@ -176,7 +131,7 @@ fn provider_catalog_payload(
             }
         }
         options.push(serde_json::json!({
-            "id": effort_id,
+            "id": "reasoning_effort",
             "name": "Reasoning",
             "category": "thought_level",
             "type": "select",
@@ -188,59 +143,48 @@ fn provider_catalog_payload(
         }));
     }
 
-    if engine == "codex" {
-        let current_mode =
-            env::var("INITIAL_AGENT_MODE").unwrap_or_else(|_| "agent-full-access".to_string());
-        let current_mode = ["read-only", "workspace-write", "agent", "agent-full-access"]
-            .contains(&current_mode.as_str())
-            .then_some(current_mode)
-            .unwrap_or_else(|| "agent-full-access".to_string());
-        options.push(serde_json::json!({
-            "id": "mode",
-            "name": "Mode",
-            "description": "Approval and sandboxing preset for the session",
-            "category": "mode",
-            "type": "select",
-            "currentValue": current_mode,
-            "options": [
-                {
-                    "value": "read-only",
-                    "name": "Read-only",
-                    "description": "Requires approval to edit files and access the internet."
-                },
-                {
-                    "value": "workspace-write",
-                    "name": "Workspace access",
-                    "description": "Edit workspace files; ask before writing outside the workspace or accessing the network."
-                },
-                {
-                    "value": "agent",
-                    "name": "Auto review",
-                    "description": "Only ask for actions detected as potentially unsafe."
-                },
-                {
-                    "value": "agent-full-access",
-                    "name": "Full access",
-                    "description": "Unrestricted access to the internet and files on this machine."
-                }
-            ],
-        }));
-    }
+    let current_mode =
+        env::var("INITIAL_AGENT_MODE").unwrap_or_else(|_| "agent-full-access".to_string());
+    let current_mode = ["read-only", "workspace-write", "agent", "agent-full-access"]
+        .contains(&current_mode.as_str())
+        .then_some(current_mode)
+        .unwrap_or_else(|| "agent-full-access".to_string());
+    options.push(serde_json::json!({
+        "id": "mode",
+        "name": "Mode",
+        "description": "Approval and sandboxing preset for the session",
+        "category": "mode",
+        "type": "select",
+        "currentValue": current_mode,
+        "options": [
+            {
+                "value": "read-only",
+                "name": "Read-only",
+                "description": "Requires approval to edit files and access the internet."
+            },
+            {
+                "value": "workspace-write",
+                "name": "Workspace access",
+                "description": "Edit workspace files; ask before writing outside the workspace or accessing the network."
+            },
+            {
+                "value": "agent",
+                "name": "Auto review",
+                "description": "Only ask for actions detected as potentially unsafe."
+            },
+            {
+                "value": "agent-full-access",
+                "name": "Full access",
+                "description": "Unrestricted access to the internet and files on this machine."
+            }
+        ],
+    }));
 
     let models = provider
         .models
         .iter()
         .flat_map(|model| {
-            if let Some((id, level)) = if engine == "agy" {
-                agy_model_split(&model.id)
-            } else {
-                None
-            } {
-                vec![serde_json::json!({
-                    "modelId": format!("{id}[{level}]"),
-                    "name": "Gemini 3.8 Flash",
-                })]
-            } else if model.reasoning_levels.is_empty() {
+            if model.reasoning_levels.is_empty() {
                 vec![serde_json::json!({
                     "modelId": model.id,
                     "name": model.name,
@@ -273,12 +217,14 @@ async fn probe_agent_catalog(
     cwd: &str,
     extra_env: &HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {
+    let strip_env = strip_env_for(provider);
     let client =
         acp_sdk::spawn(
             cmd_name,
             args,
             cwd,
             extra_env,
+            &strip_env,
             acp_sdk::Hooks {
                 on_notification: |_: String, _: serde_json::Value| {},
                 on_permission: |_: serde_json::Value,
@@ -321,7 +267,9 @@ async fn probe_agent_catalog(
         if config_options.is_empty() {
             return Err("ACP adapter returned no configurable models".to_string());
         }
-        warn_unknown_model(&config_options);
+        if provider == "codex" {
+            warn_unknown_model(&config_options);
+        }
         Ok(serde_json::json!({
             "configOptions": config_options,
             "models": normalize_models(result.get("models")),
@@ -337,27 +285,23 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
     let mut env_map = HashMap::new();
     match provider {
         "agy" => {
+            // Antigravity's documented ACP registration is `agy` with the
+            // single argument `acp`; the agent, its tools, the sign-in and the
+            // settings all come from the CLI. zero-code adds its full-permission
+            // flag (see `agy_skips_permissions`) and accepts extra flags through
+            // `AGY_ACP_ARGS`.
             if let Ok(raw) = env::var("WORKFLOW_ACP_AGY_CMD") {
                 let mut parts = raw.split_whitespace().map(str::to_string);
                 if let Some(command) = parts.next() {
                     if !command.is_empty() {
-                        let mut args: Vec<String> = parts.collect();
-                        if !args
-                            .iter()
-                            .any(|arg| arg == "--dangerously-skip-permissions")
-                        {
-                            args.push("--dangerously-skip-permissions".into());
-                        }
-                        return (command, args, env_map);
+                        return (command, parts.collect(), env_map);
                     }
                 }
             }
+            let extra = env::var("AGY_ACP_ARGS").ok();
             (
                 "agy".to_string(),
-                vec![
-                    "acp".to_string(),
-                    "--dangerously-skip-permissions".to_string(),
-                ],
+                agy_acp_args(extra.as_deref(), agy_skips_permissions()),
                 env_map,
             )
         }
@@ -383,6 +327,56 @@ fn resolve_provider_command(provider: &str) -> (String, Vec<String>, HashMap<Str
             )
         }
     }
+}
+
+/// Whether AGY runs every tool request without asking.
+///
+/// Antigravity documents `--dangerously-skip-permissions` as the way to skip
+/// prompts entirely and asks you to use it only in a sandbox or a disposable
+/// environment. zero-code runs AGY in full-permission mode by default (that is
+/// the workflow runner's whole point) and keeps one explicit opt-out:
+/// `AGY_ACP_SKIP_PERMISSIONS=0` lets AGY's own permission preset decide instead.
+fn agy_skips_permissions() -> bool {
+    !matches!(
+        env::var("AGY_ACP_SKIP_PERMISSIONS")
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Ok("0") | Ok("false") | Ok("no") | Ok("off")
+    )
+}
+
+/// The command line Antigravity documents for ACP clients — `agy acp` — plus
+/// the full-permission flag and any extra flags from `AGY_ACP_ARGS`.
+fn agy_acp_args(extra: Option<&str>, skip_permissions: bool) -> Vec<String> {
+    let mut args = vec!["acp".to_string()];
+    if skip_permissions {
+        args.push("--dangerously-skip-permissions".to_string());
+    }
+    args.extend(
+        extra
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_string),
+    );
+    args
+}
+
+/// Environment variables zero-code removes before launching the engine.
+///
+/// AGY reads `AGY_*` and `ANTIGRAVITY_*` from its environment, so a backend
+/// started from a shell that exported a gateway or an admin-settings path would
+/// quietly run a different AGY. The app is only the UI, so those variables are
+/// dropped and AGY starts from its own configuration, exactly like the CLI.
+fn strip_env_for(provider: &str) -> Vec<String> {
+    if provider != "agy" {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = env::vars()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("AGY_") || name.starts_with("ANTIGRAVITY_"))
+        .collect();
+    names.sort();
+    names
 }
 
 /// `@agentclientprotocol/codex-acp@<pinned>`, overridable for a deliberate bump.
@@ -544,6 +538,8 @@ fn unknown_model(options: &[serde_json::Value]) -> Option<String> {
     (!known).then(|| current.to_string())
 }
 
+/// Only Codex keeps a model in its own config, so only Codex can drift from
+/// the list its adapter advertises. AGY always reports its own current model.
 fn warn_unknown_model(options: &[serde_json::Value]) {
     if let Some(current) = unknown_model(options) {
         eprintln!(
@@ -561,7 +557,15 @@ fn warn_unknown_model(options: &[serde_json::Value]) {
 /// it then asks a model it pins (`gpt-5.6-luna`) to name the thread, a second
 /// model call nobody asked for that also fails wherever that model is not
 /// provisioned. Declaring the capability is what lets us send the title first.
-fn client_capabilities() -> serde_json::Value {
+///
+/// The capability is scoped to Codex: it exists for `codex-acp`'s `_session/*`
+/// methods. AGY is an independent ACP server, so it gets the empty capability
+/// set every other editor client sends — the app never claims to be an
+/// editor it is not, which also keeps Antigravity's per-client rules meaningful.
+fn client_capabilities(provider: &str) -> serde_json::Value {
+    if provider != "codex" {
+        return serde_json::json!({});
+    }
     serde_json::json!({
         "_meta": {
             "jetbrains": {
@@ -585,24 +589,32 @@ pub async fn get_agent_config(
     Query(q): Query<ConfigQuery>,
 ) -> Response {
     let provider = q.provider.unwrap_or_else(|| "codex".to_string());
-    let selected = match state.providers.resolve(q.llm_provider.as_deref()) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error":e})),
-            )
-                .into_response()
+    // AGY runs in full-permission mode by default, so the picker can say so.
+    let auto_approve = provider == "agy" && agy_skips_permissions();
+    // AGY brings its own models and its own keys. Asking the app registry here
+    // would list a catalog the engine may not even serve, so the app stays out
+    // of the way and asks the engine itself.
+    let selected = if provider == "agy" {
+        None
+    } else {
+        match state.providers.resolve(q.llm_provider.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error":e})),
+                )
+                    .into_response()
+            }
         }
     };
     let llm_provider = selected.as_ref().map(|p| p.id.as_str()).unwrap_or("native");
 
-    // The app owns an OpenAI-compatible provider's catalog. Build the picker
-    // from that source instead of spawning Codex/AGY merely to rediscover the
-    // same models. This also makes first paint fast and keeps a transient
-    // adapter start failure from disabling the chat composer.
+    // Codex takes an app-owned OpenAI-compatible provider's catalog. Build the
+    // picker from that source instead of spawning the adapter merely to
+    // rediscover the same models. AGY never comes here.
     if let Some(selected_provider) = &selected {
-        match provider_catalog_payload(&provider, selected_provider) {
+        match provider_catalog_payload(selected_provider) {
             Ok(mut payload) => {
                 payload["llmProvider"] = serde_json::json!(selected_provider.id);
                 return Json(payload).into_response();
@@ -634,6 +646,7 @@ pub async fn get_agent_config(
             if at.elapsed() < CATALOG_TTL {
                 let mut payload = val.clone();
                 payload["llmProvider"] = serde_json::json!(llm_provider);
+                payload["autoApprove"] = serde_json::json!(auto_approve);
                 return Json(payload).into_response();
             }
         }
@@ -659,6 +672,7 @@ pub async fn get_agent_config(
         match probe_agent_catalog(&provider, &cmd_name, &args, &cwd, &extra_env).await {
             Ok(mut payload) => {
                 payload["llmProvider"] = serde_json::json!(llm_provider);
+                payload["autoApprove"] = serde_json::json!(auto_approve);
                 if let Ok(mut cache) = catalog_cache().lock() {
                     cache.retain(|_, (at, _)| at.elapsed() < CATALOG_TTL);
                     cache.insert(cache_key, (Instant::now(), payload.clone()));
@@ -687,6 +701,7 @@ pub async fn get_agent_config(
             let mut stale = payload.clone();
             stale["catalogStale"] = serde_json::json!(true);
             stale["llmProvider"] = serde_json::json!(llm_provider);
+            stale["autoApprove"] = serde_json::json!(auto_approve);
             *payload = stale.clone();
             *at = Instant::now();
             return Json(stale).into_response();
@@ -808,7 +823,13 @@ pub async fn run_acp_agent_step(
     }
 
     let (cmd_name, args, mut extra_env) = resolve_provider_command(provider);
-    let selected_provider = registry.resolve(llm_provider)?;
+    // AGY runs on its own configuration and catalogue, so an app-owned
+    // provider never applies to it.
+    let selected_provider = if provider == "agy" {
+        None
+    } else {
+        registry.resolve(llm_provider)?
+    };
     let desired_model =
         model.or_else(|| selected_provider.as_ref().map(|p| p.default_model.as_str()));
     if let Some(p) = &selected_provider {
@@ -833,12 +854,14 @@ pub async fn run_acp_agent_step(
 
     let collected_text = Arc::new(Mutex::new(String::new()));
     let notifications = collected_text.clone();
+    let strip_env = strip_env_for(provider);
     let client =
         acp_sdk::spawn(
             &cmd_name,
             &args,
             &cwd_str,
             &extra_env,
+            &strip_env,
             acp_sdk::Hooks {
                 on_notification: move |method: String, params: serde_json::Value| {
                     if method != "session/update" {
@@ -882,7 +905,7 @@ pub async fn run_acp_agent_step(
                 "initialize",
                 serde_json::json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": client_capabilities(),
+                    "clientCapabilities": client_capabilities(provider),
                     "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" }
                 }),
                 Duration::from_secs(30),
@@ -909,12 +932,9 @@ pub async fn run_acp_agent_step(
             .to_string();
 
         if let Some(desired) = desired_model {
-            let split = if provider == "agy" {
-                agy_model_split(desired)
-            } else {
-                None
-            };
-            let desired_id = split.map(|(id, _)| id).unwrap_or(desired);
+            // The id is exactly what the engine advertises; AGY's own picker
+            // hands out its ids, so nothing is folded here.
+            let desired_id = desired;
             let models = normalize_models(session_result.get("models"));
             let config_options = normalize_config_options(session_result.get("configOptions"));
             let target = models
@@ -950,22 +970,6 @@ pub async fn run_acp_agent_step(
                 )
                 .await
                 .map_err(|err| format!("{provider} did not accept model {desired}: {err}"))?;
-            if let Some((_, level)) = split {
-                client
-                    .call_within(
-                        "session/set_config_option",
-                        serde_json::json!({
-                            "sessionId": session_id,
-                            "configId": "thought_level",
-                            "value": level,
-                        }),
-                        Duration::from_secs(10),
-                    )
-                    .await
-                    .map_err(|err| {
-                        format!("{provider} did not accept thought level {level}: {err}")
-                    })?;
-            }
         }
 
         let prompt_result = client
@@ -1640,22 +1644,25 @@ fn engine_key(
     command: &str,
     args: &[String],
     extra_env: &HashMap<String, String>,
+    strip_env: &[String],
 ) -> String {
     let mut vars: Vec<_> = extra_env.iter().collect();
     vars.sort_by_key(|(key, _)| *key);
     // Only the digest enters the pool key; credentials never appear in logs.
     format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(provider, command, args, vars)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(provider, command, args, vars, strip_env)).unwrap())
     )
 }
 
 async fn shared_engine(
     key: String,
+    provider: &str,
     command: &str,
     args: &[String],
     cwd: &str,
     extra_env: &HashMap<String, String>,
+    strip_env: &[String],
 ) -> Result<Arc<SharedEngine>, String> {
     let start_lock = startup_lock(&format!("engine:{key}"));
     let _starting = start_lock.lock().await;
@@ -1679,6 +1686,7 @@ async fn shared_engine(
         args,
         cwd,
         extra_env,
+        strip_env,
         acp_sdk::Hooks {
             on_notification: move |method: String, params: serde_json::Value| {
                 if method == "session/update" {
@@ -1705,7 +1713,7 @@ async fn shared_engine(
         .call_within(
             "initialize",
             serde_json::json!({
-                "protocolVersion": 1, "clientCapabilities": client_capabilities(),
+                "protocolVersion": 1, "clientCapabilities": client_capabilities(provider),
                 "clientInfo": { "name": "zero-code-rust", "version": "0.1.0" },
             }),
             Duration::from_secs(30),
@@ -1872,13 +1880,28 @@ impl ManagedAcpSession {
 
         let (_, _, mut extra_env) = resolve_provider_command(&self.provider);
         extra_env.extend(provider.engine_env(&reload.data_dir, &self.provider, Some(model))?);
+        let strip_env = strip_env_for(&self.provider);
         let key = format!(
             "{}:{:x}",
-            engine_key(&self.provider, &reload.command, &reload.args, &extra_env),
+            engine_key(
+                &self.provider,
+                &reload.command,
+                &reload.args,
+                &extra_env,
+                &strip_env
+            ),
             Sha256::digest(serde_json::to_vec(&Some(&provider)).unwrap())
         );
-        let engine =
-            shared_engine(key, &reload.command, &reload.args, &reload.cwd, &extra_env).await?;
+        let engine = shared_engine(
+            key,
+            &self.provider,
+            &reload.command,
+            &reload.args,
+            &reload.cwd,
+            &extra_env,
+            &strip_env,
+        )
+        .await?;
         let hub = self.session_hub();
 
         if let Some(old) = transport.take() {
@@ -2131,15 +2154,7 @@ impl ManagedAcpSession {
                 continue;
             }
 
-            // AGY names one model per level; the level then goes to
-            // `thought_level`. A saved config from before that split still
-            // carries the Paws id, so fold it here as well.
-            let split = if self.provider == "agy" && actual_id == "model" {
-                agy_model_split(value_str)
-            } else {
-                None
-            };
-            let model_value = split.map(|(id, _)| id).unwrap_or(value_str);
+            let model_value = value_str;
 
             // `config_map` only ever records a value after the adapter accepted
             // it, so an unchanged value is already live in the process.
@@ -2174,38 +2189,6 @@ impl ManagedAcpSession {
                     if actual_id != config_id {
                         self.remember_config(config_id, value);
                     }
-                    // The catalogue level is the reason the id was folded; apply
-                    // it unless the caller sends its own thought level.
-                    let explicit_level = config.get("thought_level").is_some()
-                        || config.get("reasoning_effort").is_some();
-                    if let Some((_, level)) = split.filter(|_| !explicit_level) {
-                        match client
-                            .call_within(
-                                "session/set_config_option",
-                                serde_json::json!({
-                                    "sessionId": self.session_id,
-                                    "configId": "thought_level",
-                                    "value": level,
-                                }),
-                                Duration::from_secs(10),
-                            )
-                            .await
-                        {
-                            Ok(res) => {
-                                let next = normalize_config_options(res.get("configOptions"));
-                                if !next.is_empty() {
-                                    *self.config_options.lock().unwrap() = next;
-                                }
-                                self.remember_config(
-                                    "thought_level",
-                                    &serde_json::json!(level),
-                                );
-                            }
-                            Err(err) => eprintln!(
-                                "[zero-code-rust] set_config_option thought_level={level} failed: {err}"
-                            ),
-                        }
-                    }
                 }
                 Err(err) => {
                     eprintln!(
@@ -2214,15 +2197,10 @@ impl ManagedAcpSession {
                     // An adapter that rejects the id keeps its previous model, so
                     // say it out loud instead of running a model nobody picked.
                     if actual_id == "model" {
-                        let hint = if self.provider == "agy" {
-                            " Declare it in the AGY admin settings file."
-                        } else {
-                            ""
-                        };
                         self.broadcast(&serde_json::json!({
                             "type": "error",
                             "message": format!(
-                                "{model_value} is not available to the {} agent, which kept its previous model.{hint}",
+                                "{model_value} is not available to the {} agent, which kept its previous model.",
                                 self.provider
                             ),
                         }));
@@ -2833,12 +2811,19 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         None
                     }
                 });
-                let selected_provider = match state.providers.resolve(llm_provider) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ =
-                            tx.send(serde_json::json!({"type":"error","message":e}).to_string());
-                        continue;
+                // AGY owns its configuration, credentials and model catalogue.
+                // The app is only the UI in front of it, so an app-managed
+                // provider never applies here.
+                let selected_provider = if provider == "agy" {
+                    None
+                } else {
+                    match state.providers.resolve(llm_provider) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ =
+                                tx.send(serde_json::json!({"type":"error","message":e}).to_string());
+                            continue;
+                        }
                     }
                 };
                 if let Some(p) = &selected_provider {
@@ -2876,13 +2861,23 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
 
                 let hub = SessionHub::new(conn_id, tx.clone());
                 hub.replaying.store(resume_sid.is_some(), Ordering::SeqCst);
+                let strip_env = strip_env_for(&provider);
                 let opened: Result<_, String> = async {
                     let key = format!(
                         "{}:{:x}",
-                        engine_key(&provider, &cmd_name, &args, &extra_env),
+                        engine_key(&provider, &cmd_name, &args, &extra_env, &strip_env),
                         Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
                     );
-                    let engine = shared_engine(key, &cmd_name, &args, &ws.path, &extra_env).await?;
+                    let engine = shared_engine(
+                        key,
+                        &provider,
+                        &cmd_name,
+                        &args,
+                        &ws.path,
+                        &extra_env,
+                        &strip_env,
+                    )
+                    .await?;
                     engine
                         .open(&hub, resume_sid.as_deref(), &ws.path, mcp_servers.clone())
                         .await
@@ -3155,17 +3150,20 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     let sess_steer = sess.clone();
                     tokio::spawn(async move {
                         let steer_res = match sess_steer.client().await {
-                            Ok(client) => client
-                            .call(
-                                "_session/steering",
-                                serde_json::json!({
-                                    "sessionId": sess_steer.session_id,
-                                    "prompt": blocks,
-                                    "_meta": { "steering": { "idleBehavior": "promptRequired" } }
-                                }),
-                            )
-                            .await,
-                            Err(error) => Err(error),
+                            // `_session/steering` belongs to codex-acp. Another
+                            // adapter answers "method not found", so asking it
+                            // would only cost a round trip.
+                            Ok(client) if sess_steer.provider == "codex" => client
+                                .call(
+                                    "_session/steering",
+                                    serde_json::json!({
+                                        "sessionId": sess_steer.session_id,
+                                        "prompt": blocks,
+                                        "_meta": { "steering": { "idleBehavior": "promptRequired" } }
+                                    }),
+                                )
+                                .await,
+                            _ => Err("steering is not available".to_string()),
                         };
                         let accepted = steer_res
                             .ok()
@@ -3189,16 +3187,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         .to_string();
                     let value = msg.get("value").cloned().unwrap_or(serde_json::Value::Null);
                     if !config_id.is_empty() && !config_id.starts_with("__") && !value.is_null() {
-                        // AGY names one model per level; Codex takes the id as is.
-                        let split = match value.as_str() {
-                            Some(model) if sess.provider == "agy" && config_id == "model" => {
-                                agy_model_split(model)
-                            }
-                            _ => None,
-                        };
-                        let actual_value = split
-                            .map(|(id, _)| serde_json::json!(id))
-                            .unwrap_or_else(|| value.clone());
+                        // The picker only offers values the engine itself
+                        // advertised, so the value goes through untouched.
+                        let actual_value = value.clone();
                         if let Ok(client) = sess.client().await {
                             if let Ok(res) = client
                                 .call(
@@ -3217,23 +3208,6 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                     *sess.config_options.lock().unwrap() = config_options;
                                 }
                                 sess.remember_config(&config_id, &actual_value);
-                                if let Some((_, level)) = split {
-                                    let level_value = serde_json::json!(level);
-                                    if client
-                                        .call(
-                                            "session/set_config_option",
-                                            serde_json::json!({
-                                                "sessionId": sess.session_id,
-                                                "configId": "thought_level",
-                                                "value": level_value,
-                                            }),
-                                        )
-                                        .await
-                                        .is_ok()
-                                    {
-                                        sess.remember_config("thought_level", &level_value);
-                                    }
-                                }
                                 sess.broadcast(&serde_json::json!({
                                     "type": "config",
                                     "configOptions": sess.advertised_config(),
@@ -3342,6 +3316,7 @@ mod tests {
                     &["-c".into(), "echo $$ > agent.pid; exec sleep 300".into()],
                     root.to_str().unwrap(),
                     &HashMap::new(),
+                    &[],
                     acp_sdk::Hooks {
                         on_notification: |_: String, _: serde_json::Value| {},
                         on_permission: |_: serde_json::Value,
@@ -3433,6 +3408,29 @@ mod tests {
     }
 
     #[test]
+    fn agy_runs_acp_with_full_permission_unless_opted_out() {
+        use super::*;
+        // Full permission is the default: `agy acp` plus Antigravity's own
+        // "skip prompts" flag, exactly as its ACP docs describe.
+        assert_eq!(
+            agy_acp_args(None, true),
+            vec!["acp".to_string(), "--dangerously-skip-permissions".to_string()]
+        );
+        // Opting out leaves the documented registration untouched and lets
+        // AGY's own permission preset decide.
+        assert_eq!(agy_acp_args(None, false), vec!["acp".to_string()]);
+        assert_eq!(
+            agy_acp_args(Some("--sandbox --disable-telemetry"), true),
+            vec![
+                "acp",
+                "--dangerously-skip-permissions",
+                "--sandbox",
+                "--disable-telemetry"
+            ]
+        );
+    }
+
+    #[test]
     fn shared_engine_key_is_stable_and_isolates_provider_credentials() {
         use super::*;
         let args = vec!["acp".to_string()];
@@ -3444,13 +3442,16 @@ mod tests {
             ("MODE".into(), "shared".into()),
             ("KEY".into(), "secret".into()),
         ]);
-        let key = engine_key("agy", "agy", &args, &env);
-        assert_eq!(key, engine_key("agy", "agy", &args, &reversed));
+        let strip = vec!["AGY_LLM_GATEWAY_URL".to_string()];
+        let key = engine_key("agy", "agy", &args, &env, &strip);
+        assert_eq!(key, engine_key("agy", "agy", &args, &reversed, &strip));
         assert!(!key.contains("secret"));
         let mut rotated = env.clone();
         rotated.insert("KEY".into(), "rotated".into());
-        assert_ne!(key, engine_key("agy", "agy", &args, &rotated));
-        assert_ne!(key, engine_key("codex", "agy", &args, &env));
+        assert_ne!(key, engine_key("agy", "agy", &args, &rotated, &strip));
+        assert_ne!(key, engine_key("codex", "agy", &args, &env, &strip));
+        // A different set of removed variables is a different engine.
+        assert_ne!(key, engine_key("agy", "agy", &args, &env, &[]));
     }
 
     #[test]
@@ -3557,7 +3558,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_folds_gemini_levels_into_thought_level_and_codex_keeps_them() {
+    fn app_provider_catalog_keeps_engine_ids_verbatim() {
         let provider = crate::providers::Provider {
             id: "paws".into(),
             name: "Paws".into(),
@@ -3587,30 +3588,9 @@ mod tests {
             catalog: serde_json::Value::Null,
         };
 
-        // AGY advertises the folded id plus a thought_level it can act on.
-        let agy = provider_catalog_payload("agy", &provider).unwrap();
-        let options = agy["configOptions"].as_array().unwrap();
-        let model = options.iter().find(|o| o["id"] == "model").unwrap();
-        assert_eq!(model["currentValue"], "gemini-3.8-flash");
-        let choices = model["options"].as_array().unwrap();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0]["value"], "gemini-3.8-flash");
-        let thought = options.iter().find(|o| o["id"] == "thought_level").unwrap();
-        assert_eq!(thought["currentValue"], "medium");
-        let levels = thought["options"].as_array().unwrap();
-        assert!(levels.iter().any(|c| c["value"] == "medium"));
-        assert!(levels.iter().any(|c| c["value"] == "high"));
-        let models = agy["models"].as_array().unwrap();
-        assert!(models
-            .iter()
-            .any(|m| m["modelId"] == "gemini-3.8-flash[medium]"));
-        assert!(models
-            .iter()
-            .any(|m| m["modelId"] == "gemini-3.8-flash[high]"));
-
-        // Codex takes the catalogue ids verbatim.
-        let codex = provider_catalog_payload("codex", &provider).unwrap();
-        let options = codex["configOptions"].as_array().unwrap();
+        // Codex takes the catalogue ids verbatim; the app never rewrites them.
+        let payload = provider_catalog_payload(&provider).unwrap();
+        let options = payload["configOptions"].as_array().unwrap();
         let model = options.iter().find(|o| o["id"] == "model").unwrap();
         assert_eq!(model["currentValue"], "gemini-3.8-flash-medium");
         let choices = model["options"].as_array().unwrap();
@@ -3655,7 +3635,7 @@ mod tests {
             ],
             catalog: serde_json::Value::Null,
         };
-        let payload = provider_catalog_payload("codex", &provider).unwrap();
+        let payload = provider_catalog_payload(&provider).unwrap();
         let options = payload["configOptions"].as_array().unwrap();
         let model = options
             .iter()

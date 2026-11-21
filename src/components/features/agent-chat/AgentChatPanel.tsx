@@ -16,8 +16,6 @@ import {
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
-import { useProviders } from "#/api/providers";
-import { engineModel } from "#/workflow/core/engine-model";
 import type { WorkspaceSummary } from "#/api/workspaces";
 import { useChatStore } from "#/stores/chat-store";
 import { useShellStore } from "#/stores/shell-store";
@@ -99,7 +97,6 @@ export function AgentChatPanel({
   );
   const session = useChatStore((state) => state.sessions[activeKey]);
   const ensure = useChatStore((state) => state.ensure);
-  const llmProviders = useProviders();
   const loadConfig = useChatStore((state) => state.loadConfig);
   const markSeen = useChatStore((state) => state.markSeen);
   const toggleSidebar = useShellStore((state) => state.toggleSidebar);
@@ -157,50 +154,6 @@ export function AgentChatPanel({
   }, [loadConfig, activeKey, provider]);
   // Once a turn exists the provider is fixed for the thread.
   const started = !empty || Boolean(session?.sessionId);
-  const modelOption = configOptions.find((o) => o.category === "model");
-  const modelValue = modelOption
-    ? (config[modelOption.id] ?? String(modelOption.currentValue ?? ""))
-    : (config.model ?? "");
-  const llmProviderId =
-    config.__llm_provider ??
-    (!session?.sessionId ? (llmProviders.default_provider ?? null) : null);
-  const llmProvider = llmProviders.providers.find(
-    (candidate) => candidate.id === llmProviderId,
-  );
-  const isAgy = provider === "agy";
-  const pickerId = (model: string) =>
-    isAgy ? engineModel("agy", model).model : model;
-  // Engine catalogues are intentionally excluded from the chat picker. Codex
-  // and AGY execute the turn, but the app-owned provider is the only model
-  // source the user can select here. AGY takes the Gemini level from
-  // `thought_level`, so its catalogue variants collapse into one entry.
-  const seen = new Set<string>();
-  const combinedModels = (llmProvider?.models ?? []).flatMap((model) => {
-    const value = pickerId(model.id);
-    if (seen.has(value)) return [];
-    seen.add(value);
-    return [
-      {
-        value,
-        name: value === model.id ? model.name : "Gemini 3.8 Flash",
-        description:
-          modelOption?.options.find((option) => option.value === value)
-            ?.description ??
-          modelOption?.options.find((option) => option.value === model.id)
-            ?.description ??
-          undefined,
-      },
-    ];
-  });
-  const combinedSelection = pickerId(modelValue);
-  const selectedModel = combinedModels.find(
-    (model) => model.value === combinedSelection,
-  );
-  const combinedLabel =
-    llmProvider && selectedModel
-      ? `${llmProvider.name} · ${selectedModel.name}`
-      : "No app model";
-
   const updatePinned = useCallback(() => {
     const node = scrollRef.current;
     if (!node) return;
@@ -501,13 +454,7 @@ export function AgentChatPanel({
               models={session?.models ?? []}
               loading={session?.configStatus === "loading"}
               provider={provider}
-              modelChoices={
-                provider !== "simulate" ? combinedModels : undefined
-              }
-              modelSelection={
-                provider !== "simulate" ? combinedSelection : undefined
-              }
-              modelLabel={provider !== "simulate" ? combinedLabel : undefined}
+              autoApprove={session?.autoApprove ?? false}
               onChange={(configId, value) =>
                 actions.setConfig(activeKey, configId, value)
               }

@@ -12,14 +12,16 @@ export interface AgentConfigResponse {
   /** A short backend/network outage can clear without the user changing anything. */
   retryable?: boolean;
   llmProvider?: string;
+  /** True when the engine approves tool requests without asking. */
+  autoApprove?: boolean;
   /** True when the server kept the last known provider catalogue. */
   catalogStale?: boolean;
 }
 
 /**
- * The settings an ACP agent exposes. When an app-managed provider is selected,
- * the server returns its model catalogue directly without probing the agent.
- * Otherwise it probes the agent once and caches the answer.
+ * The settings an ACP agent exposes. Codex takes an app-managed provider's
+ * catalogue when one is configured; AGY always answers with the models it
+ * reports itself. Otherwise the server probes the agent once and caches it.
  */
 export async function fetchAgentConfig(
   provider: string,

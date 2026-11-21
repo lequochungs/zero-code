@@ -65,12 +65,28 @@ before committing.
   `CODEX_ACP_PROMPT_SUGGESTIONS=false`: the follow-up suggestions it would
   generate after every turn are not rendered anywhere and also use that pinned
   model.
-- AGY as ACP provider (`WORKFLOW_ACP_AGY_CMD="agy acp"`, default): AGY resolves
-  models via Tier 1 (`/etc/antigravity/admin_settings.json` under `models.list`)
-  before Tier 3 (`AGY_LLM_GATEWAY_MODELS`). Custom gateway models must be
-  specified in `admin_settings.json` with explicit `maxTokens` (context window)
-  and `maxOutputTokens` (completion budget), otherwise AGY defaults to 32k/4k
-  and crashes with `maxMessageTokens must be positive, got 0` on large contexts.
+- AGY as ACP provider runs as the engine and zero-code is only its UI. The
+  adapter is launched exactly as Antigravity documents for ACP clients: `agy`
+  with the single argument `acp`, plus `--dangerously-skip-permissions` because
+  the app runs AGY in full-permission mode by default
+  (`AGY_ACP_SKIP_PERMISSIONS=0` opts out, `WORKFLOW_ACP_AGY_CMD` replaces the
+  command line, `AGY_ACP_ARGS` appends extra flags). With approvals enabled the
+  requests reach the UI and pause the turn, and headless workflow steps need
+  `WORKFLOW_AGENT_AUTO_APPROVE=1` to answer them. `initialize` sends an honest `clientInfo` and an empty capability set to
+  AGY (the JetBrains Air `sessionIndex` capability is `codex-acp`-only), since
+  Antigravity scopes some models to specific editor clients and impersonating
+  one is out of bounds. The backend also sets no `AGY_LLM_GATEWAY_*` variables,
+  writes no `admin_settings.json`, folds no model ids and injects no prompt. It also strips every `AGY_*`/`ANTIGRAVITY_*` variable from the
+  adapter's environment (`acp_sdk::spawn(strip_env)`, `env -u`), so a backend
+  started from a shell that exported a gateway still runs the same AGY the CLI
+  would; the engine pool key includes that strip list. `/api/agent/config?provider=agy` probes `session/new`, so the picker
+  lists exactly the models and options AGY reports, and a choice goes back
+  verbatim through `session/set_config_option`. App-registry providers,
+  `CODEX_CONFIG`, model instructions and `initialize`-time renames stay
+  Codex-only. Configure AGY's gateway/models in AGY's own
+  `admin_settings.json` with explicit `maxTokens` (context window) and
+  `maxOutputTokens` (completion budget), otherwise AGY defaults to 32k/4k and
+  crashes with `maxMessageTokens must be positive, got 0` on large contexts.
 - `WORKFLOW_AGENT_SIMULATE=1` (or `provider = "simulate"` on an agent node)
   keeps a workflow run deterministic and offline.
 - Supported node types: `trigger`, `condition`, `action`, `llm`, `agent`,

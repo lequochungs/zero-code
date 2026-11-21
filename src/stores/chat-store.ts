@@ -90,6 +90,8 @@ export interface ChatSession {
   configOptions: AgentConfigOption[];
   /** Every model×effort pair the agent accepts (reasoning differs per model). */
   models: AgentModelOption[];
+  /** True when the engine approves tool requests without asking. */
+  autoApprove: boolean;
   /** Current selection by option id; sent with the start and on change. */
   config: Record<string, string>;
   configStatus: "idle" | "loading" | "ready";
@@ -137,6 +139,7 @@ function emptySession(
     permissions: [],
     configOptions: [],
     models: [],
+    autoApprove: false,
     config: {},
     configStatus: "idle",
     catalogProvider: null,
@@ -1310,6 +1313,9 @@ export const useChatStore = create<ChatStore>((set, get) => {
           ? []
           : (currentSession?.configOptions ?? []),
         models: usedLlmProvider ? [] : (currentSession?.models ?? []),
+        autoApprove: usedLlmProvider
+          ? false
+          : (currentSession?.autoApprove ?? false),
         config,
         configStatus: usedLlmProvider
           ? "idle"
@@ -1545,6 +1551,7 @@ export const useChatStore = create<ChatStore>((set, get) => {
           provider,
           configOptions: [],
           models: [],
+          autoApprove: false,
           config: session.config.__llm_provider
             ? { __llm_provider: session.config.__llm_provider }
             : {},
@@ -1582,66 +1589,76 @@ export const useChatStore = create<ChatStore>((set, get) => {
         configError: undefined,
         catalogProvider: catalogKey,
       }));
-      // Omitting the provider lets the backend resolve the app's default
-      // provider. Passing "native" would spawn Codex/AGY and expose the
-      // engine's own catalogue, which is not a selectable model source here.
+      // Omitting the provider lets the backend resolve the app's default.
+      // Codex then serves the app catalogue; AGY always answers with its own
+      // models, because zero-code is only the UI in front of that engine.
       void fetchAgentConfig(provider, session.config.__llm_provider)
-        .then(({ configOptions, models, llmProvider, error, retryable }) => {
-          // The picker may have moved on while the probe was in flight; a
-          // late answer must not relabel the newly selected provider.
-          if (
-            get().sessions[key]?.provider !== provider ||
-            get().sessions[key]?.catalogProvider !== catalogKey ||
-            configRequestIds.get(key) !== requestId
-          )
-            return;
-          if (configOptions.length === 0) {
-            update(key, (current) => ({
-              ...current,
-              configStatus: "idle",
-              configError:
-                error ?? "Cannot load models for this engine and provider.",
-            }));
-            if (retryable) {
-              scheduleConfigRetry(key, provider, catalogKey);
-            } else {
-              configRetryAttempts.delete(key);
+        .then(
+          ({
+            configOptions,
+            models,
+            llmProvider,
+            autoApprove,
+            error,
+            retryable,
+          }) => {
+            // The picker may have moved on while the probe was in flight; a
+            // late answer must not relabel the newly selected provider.
+            if (
+              get().sessions[key]?.provider !== provider ||
+              get().sessions[key]?.catalogProvider !== catalogKey ||
+              configRequestIds.get(key) !== requestId
+            )
+              return;
+            if (configOptions.length === 0) {
+              update(key, (current) => ({
+                ...current,
+                configStatus: "idle",
+                configError:
+                  error ?? "Cannot load models for this engine and provider.",
+              }));
+              if (retryable) {
+                scheduleConfigRetry(key, provider, catalogKey);
+              } else {
+                configRetryAttempts.delete(key);
+              }
+              return;
             }
-            return;
-          }
-          clearConfigRetry(key);
-          configRetryAttempts.delete(key);
-          update(key, (current) => {
-            const requested = current.config.model;
-            const modelOption = configOptions.find(
-              (o) => o.category === "model",
-            );
-            const supported =
-              !current.config.__model_name ||
-              modelOption?.options.some(
-                (choice) =>
-                  choice.value === requested ||
-                  choice.name === requested ||
-                  choice.name === current.config.__model_name,
+            clearConfigRetry(key);
+            configRetryAttempts.delete(key);
+            update(key, (current) => {
+              const requested = current.config.model;
+              const modelOption = configOptions.find(
+                (o) => o.category === "model",
               );
-            return {
-              ...current,
-              configOptions,
-              models: models ?? [],
-              config: supported
-                ? {
-                    ...seedConfig(configOptions, current.config),
-                    ...(llmProvider ? { __llm_provider: llmProvider } : {}),
-                  }
-                : current.config,
-              configStatus: "ready",
-              configError: supported
-                ? undefined
-                : "This model is not available in this engine. Choose another model.",
-              catalogProvider: `${provider}:${llmProvider ?? session.config.__llm_provider ?? "default"}`,
-            };
-          });
-        })
+              const supported =
+                !current.config.__model_name ||
+                modelOption?.options.some(
+                  (choice) =>
+                    choice.value === requested ||
+                    choice.name === requested ||
+                    choice.name === current.config.__model_name,
+                );
+              return {
+                ...current,
+                configOptions,
+                models: models ?? [],
+                autoApprove: Boolean(autoApprove),
+                config: supported
+                  ? {
+                      ...seedConfig(configOptions, current.config),
+                      ...(llmProvider ? { __llm_provider: llmProvider } : {}),
+                    }
+                  : current.config,
+                configStatus: "ready",
+                configError: supported
+                  ? undefined
+                  : "This model is not available in this engine. Choose another model.",
+                catalogProvider: `${provider}:${llmProvider ?? session.config.__llm_provider ?? "default"}`,
+              };
+            });
+          },
+        )
         .catch(() => {
           if (
             get().sessions[key]?.provider !== provider ||

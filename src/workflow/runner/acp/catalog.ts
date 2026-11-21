@@ -37,7 +37,9 @@ export async function loadAgentConfigOptions(
   const provider = resolveAcpProvider(providerId ?? "codex", llmProvider);
   if (!provider) return empty;
 
-  const selected = registeredProvider(llmProvider);
+  // AGY brings its own catalogue, so an app-owned provider never applies.
+  const selected =
+    provider.id === "agy" ? null : registeredProvider(llmProvider);
   const cacheKey = `${provider.id}:${createHash("sha256").update(JSON.stringify(selected)).digest("hex")}`;
   const cached = cache.get(cacheKey);
   if (cached && Date.now() - cached.at < TTL_MS) return cached.catalog;
