@@ -323,6 +323,7 @@ async fn main() {
         .route("/api/gates", get(executor::list_gates))
         .route("/api/gates/{id}/resolve", post(executor::resolve_gate))
         // WebSockets
+        .route("/ws/cua/secondary", get(cua::ws_secondary_viewer))
         .route("/ws/agent", get(acp::ws_agent_handler))
         .route("/ws/terminal", get(terminal::ws_terminal_handler))
         .fallback(spa_fallback)

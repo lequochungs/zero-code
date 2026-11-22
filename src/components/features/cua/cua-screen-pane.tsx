@@ -13,6 +13,7 @@ import { toast } from "react-hot-toast";
 import { fetchCuaFrame, fetchCuaStatus, runCuaAction } from "#/api/cua";
 import type {
   CuaContainerStatus,
+  CuaDesktop,
   CuaLifecycleAction,
 } from "#/workflow/core/cua-protocol";
 import { cn } from "#/utils/utils";
@@ -30,6 +31,28 @@ export function CuaScreenPane({
   workspacePath,
   className,
 }: CuaScreenPaneProps) {
+  const [desktop, setDesktop] = useState<CuaDesktop>("primary");
+  return (
+    <CuaDesktopPane
+      key={desktop}
+      desktop={desktop}
+      onDesktopChange={setDesktop}
+      workspacePath={workspacePath}
+      className={className}
+    />
+  );
+}
+
+function CuaDesktopPane({
+  workspacePath,
+  className,
+  desktop,
+  onDesktopChange,
+}: CuaScreenPaneProps & {
+  desktop: CuaDesktop;
+  onDesktopChange: (desktop: CuaDesktop) => void;
+}) {
+  const desktopSelectorId = React.useId();
   const [status, setStatus] = useState<CuaContainerStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<CuaLifecycleAction | null>(null);
@@ -39,27 +62,30 @@ export function CuaScreenPane({
   const [autoStream, setAutoStream] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const loadStatus = useCallback(async (probe = true) => {
-    try {
-      setError(null);
-      const res = await fetchCuaStatus(probe);
-      setStatus(res.status);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadStatus = useCallback(
+    async (probe = true) => {
+      try {
+        setError(null);
+        const res = await fetchCuaStatus(probe, desktop);
+        setStatus(res.status);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setLoading(false);
+      }
+    },
+    [desktop],
+  );
 
   const refreshFrame = useCallback(async () => {
     try {
-      const frame = await fetchCuaFrame();
+      const frame = await fetchCuaFrame(desktop);
       setFrameDataUrl(`data:image/${frame.format};base64,${frame.png}`);
       setFrameCapturedAt(frame.capturedAt);
     } catch {
       // Ignore transient frame poll errors while desktop is booting
     }
-  }, []);
+  }, [desktop]);
 
   useEffect(() => {
     void loadStatus(true);
@@ -81,7 +107,11 @@ export function CuaScreenPane({
     setBusyAction(action);
     setError(null);
     try {
-      const res = await runCuaAction(action, workspacePath);
+      const res = await runCuaAction(
+        action,
+        desktop === "primary" ? workspacePath : undefined,
+        desktop,
+      );
       setStatus(res.status);
       if (action === "pull") {
         toast.success("TryCua desktop image prepared");
@@ -118,9 +148,26 @@ export function CuaScreenPane({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-800 px-3 py-2 text-xs">
         <div className="flex items-center gap-2">
           <Monitor className="h-3.5 w-3.5 text-emerald-400" aria-hidden />
-          <span className="font-medium text-neutral-100">
-            TryCua Desktop VM
-          </span>
+          <label
+            htmlFor={desktopSelectorId}
+            className="font-medium text-neutral-100"
+          >
+            TryCua desktop
+          </label>
+          <select
+            id={desktopSelectorId}
+            value={desktop}
+            disabled={busyAction !== null}
+            onChange={(event) =>
+              onDesktopChange(
+                event.target.value === "secondary" ? "secondary" : "primary",
+              )
+            }
+            className="rounded border border-neutral-600 bg-neutral-900 px-2 py-1 text-neutral-100"
+          >
+            <option value="primary">Desktop 1</option>
+            <option value="secondary">Desktop 2</option>
+          </select>
           <span
             className={cn(
               "rounded-full px-2 py-0.5 font-mono text-[10px]",
@@ -245,7 +292,7 @@ export function CuaScreenPane({
             />
           </button>
 
-          {isRunning && status?.viewerUrl && (
+          {desktop === "primary" && isRunning && status?.viewerUrl && (
             <a
               href={status.viewerUrl}
               target="_blank"
@@ -297,8 +344,11 @@ export function CuaScreenPane({
               <div>
                 Container:{" "}
                 <span className="text-neutral-200">
-                  {status?.containerName ?? "zero-code-computer"} (
-                  {status?.container ?? "missing"})
+                  {status?.containerName ??
+                    (desktop === "primary"
+                      ? "zero-code-computer"
+                      : "zero-code-computer-2")}{" "}
+                  ({status?.container ?? "missing"})
                 </span>
               </div>
             </div>

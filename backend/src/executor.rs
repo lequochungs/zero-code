@@ -925,38 +925,6 @@ async fn execute_agent_node(
     let prompt = render_template(node["prompt"].as_str().unwrap_or(""), context)?;
     let engine = node["provider"].as_str().unwrap_or("codex");
     let computer_use = node["computer_use"].as_str().unwrap_or("none");
-    // The app has one shared desktop container. Separate Git worktrees do not
-    // isolate its pointer/browser state, so workflow CUA steps must take turns.
-    let _desktop = if computer_use != "none" {
-        let path = runtime.state.data_dir.join("workflow-desktop.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    runtime.state.store.update_step(
-                        step_id,
-                        "waiting",
-                        Some(&serde_json::json!({
-                            "status":"queued", "reason":"Waiting for the shared workflow desktop"
-                        })),
-                        None,
-                    );
-                    wait_for_agent_capacity(runtime).await?;
-                }
-                Err(error) => return Err(format!("Cannot lock workflow desktop: {error}")),
-            }
-        }
-        Some(file)
-    } else {
-        None
-    };
     let cwd = crate::workflow_git::referenced_cwd(node, context)?
         .unwrap_or_else(|| runtime.state.root_dir.clone());
     let binding = worktree_binding(runtime, node, context);
@@ -1009,6 +977,28 @@ async fn execute_agent_node(
             if let Some(binding) = binding {
                 crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
             }
+            let desktop = if computer_use != "none"
+                && !matches!(engine, "agy" | "simulate")
+                && std::env::var("WORKFLOW_AGENT_SIMULATE").as_deref() != Ok("1")
+            {
+                loop {
+                    match crate::cua::allocate_desktop(&runtime.state.data_dir).await? {
+                        crate::cua::DesktopAllocation::Reserved(lease) => {
+                            break Some(lease);
+                        }
+                        crate::cua::DesktopAllocation::Offline => return Err("No TryCua desktop is ready. Start a desktop from the app and retry.".into()),
+                        crate::cua::DesktopAllocation::Busy => {
+                            runtime.state.store.update_step(step_id, "waiting", Some(&serde_json::json!({
+                                "status":"queued", "reason":"Waiting for an available workflow desktop"
+                            })), None);
+                            wait_for_agent_capacity(runtime).await?;
+                            tokio::time::sleep(Duration::from_millis(750)).await;
+                        }
+                    }
+                }
+            } else {
+                None
+            };
             let _slot = acquire_workflow_agent_slot(runtime, node, step_id).await?;
             if let Some(binding) = binding {
                 crate::workflow_git::verify_binding(binding, &runtime.run_id).await?;
@@ -1025,7 +1015,7 @@ async fn execute_agent_node(
                 &runtime.state.data_dir,
                 engine,
                 &prompt,
-                computer_use != "none",
+                desktop.as_ref(),
                 &runtime.state.providers,
                 node["llm_provider"].as_str(),
                 node["model"].as_str(),

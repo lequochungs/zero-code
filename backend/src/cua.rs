@@ -1,6 +1,9 @@
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
+    extract::{
+        ws::{Message, WebSocketUpgrade},
+        Query, State,
+    },
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -8,6 +11,7 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
     Engine as _,
 };
+use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,6 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
 
 use crate::AppState;
 
@@ -61,6 +66,119 @@ pub fn host_viewer_port() -> u16 {
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(6081)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Desktop {
+    #[default]
+    Primary,
+    Secondary,
+}
+
+impl Desktop {
+    const ALL: [Self; 2] = [Self::Primary, Self::Secondary];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Primary => CONTAINER_NAME,
+            Self::Secondary => "zero-code-computer-2",
+        }
+    }
+
+    fn workspace(self) -> &'static str {
+        match self {
+            Self::Primary => "vm-home",
+            Self::Secondary => "vm-home-2",
+        }
+    }
+
+    fn port(self) -> u16 {
+        match self {
+            Self::Primary => host_viewer_port(),
+            Self::Secondary => env::var("ZC_CUA_SECONDARY_VIEWER_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|port| *port != 0 && *port != host_viewer_port())
+                .unwrap_or_else(|| {
+                    if host_viewer_port() == 6082 {
+                        6083
+                    } else {
+                        6082
+                    }
+                }),
+        }
+    }
+
+    fn try_lock(self, data_dir: &Path) -> Result<Option<fs::File>, String> {
+        let name = match self {
+            Self::Primary => "workflow-desktop.lock",
+            Self::Secondary => "workflow-desktop-2.lock",
+        };
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(data_dir.join(name))
+            .map_err(|err| format!("Cannot open desktop lock: {err}"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(err) => Err(format!("Cannot lock desktop: {err}")),
+        }
+    }
+}
+
+pub struct DesktopLease {
+    desktop: Desktop,
+    runtime: String,
+    _lock: fs::File,
+}
+
+pub enum DesktopAllocation {
+    Reserved(DesktopLease),
+    Busy,
+    Offline,
+}
+
+/// Shared by chat and workflow workers, including workers in other processes.
+pub async fn allocate_desktop(data_dir: &Path) -> Result<DesktopAllocation, String> {
+    let (runtime, _, daemon_up) = detect_runtimes().await;
+    let Some(runtime) = runtime.filter(|_| daemon_up) else {
+        return Ok(DesktopAllocation::Offline);
+    };
+    let args = [
+        "ps".to_string(),
+        "--filter".to_string(),
+        format!("label={MANAGED_LABEL}=1"),
+        "--format".to_string(),
+        "{{.Names}}".to_string(),
+    ];
+    let (running, _) = run_cmd(&runtime, &args, 10).await?;
+    let mut busy = false;
+    for desktop in Desktop::ALL {
+        if !running.lines().any(|name| name.trim() == desktop.name()) {
+            continue;
+        }
+        if let Some(lock) = desktop.try_lock(data_dir)? {
+            let probe = cua_exec_args(&["status", "--socket", CUA_SOCKET], desktop.name(), false);
+            if run_cmd(&runtime, &probe, 8).await.is_ok() {
+                return Ok(DesktopAllocation::Reserved(DesktopLease {
+                    desktop,
+                    runtime,
+                    _lock: lock,
+                }));
+            }
+        } else {
+            busy = true;
+        }
+    }
+    Ok(if busy {
+        DesktopAllocation::Busy
+    } else {
+        DesktopAllocation::Offline
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -592,7 +710,11 @@ async fn detect_runtimes() -> (Option<String>, Vec<String>, bool) {
     (available.first().cloned(), available, false)
 }
 
-fn build_viewer_url(password: Option<&str>, port: Option<u16>) -> String {
+fn build_viewer_url(desktop: Desktop, password: Option<&str>, port: Option<u16>) -> String {
+    if desktop == Desktop::Secondary {
+        let password = urlencoding::encode(password.unwrap_or_default());
+        return format!("/chat#path=ws%2Fcua%2Fsecondary&password={password}");
+    }
     if let Ok(custom_base) = env::var("ZC_CUA_VIEWER_BASE_URL") {
         let trimmed = custom_base.trim();
         if !trimmed.is_empty() {
@@ -624,9 +746,20 @@ fn build_viewer_url(password: Option<&str>, port: Option<u16>) -> String {
 }
 
 pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContainerStatus {
-    let workspace_path = data_dir.join("vm-home").to_string_lossy().to_string();
+    desktop_status(data_dir, probe_desktop, Desktop::Primary).await
+}
+
+async fn desktop_status(
+    data_dir: &Path,
+    probe_desktop: bool,
+    desktop: Desktop,
+) -> CuaContainerStatus {
+    let workspace_path = data_dir
+        .join(desktop.workspace())
+        .to_string_lossy()
+        .to_string();
     let (runtime, available, daemon_up) = detect_runtimes().await;
-    let viewer_port = Some(host_viewer_port());
+    let viewer_port = Some(desktop.port());
 
     let mut status = CuaContainerStatus {
         platform: env::consts::OS.to_string(),
@@ -645,11 +778,11 @@ pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContaine
         image_ref: image_ref(),
         base_image_ref: base_image_ref(),
         driver_version: CUA_DRIVER_VERSION.to_string(),
-        container_name: CONTAINER_NAME.to_string(),
+        container_name: desktop.name().to_string(),
         workspace_path,
         workspace_guest_path: VM_WORKSPACE_GUEST.to_string(),
         viewer_port,
-        viewer_url: build_viewer_url(None, viewer_port),
+        viewer_url: build_viewer_url(desktop, None, viewer_port),
     };
 
     let Some(rt) = runtime else {
@@ -677,7 +810,7 @@ pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContaine
         }
     }
 
-    let inspect_ctr_args = vec!["inspect".to_string(), CONTAINER_NAME.to_string()];
+    let inspect_ctr_args = vec!["inspect".to_string(), desktop.name().to_string()];
     if let Ok((stdout, _)) = run_cmd(&rt, &inspect_ctr_args, 10).await {
         if let Ok(parsed) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout) {
             if let Some(detail) = parsed.first() {
@@ -706,7 +839,7 @@ pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContaine
                             .iter()
                             .filter_map(|e| e.as_str())
                             .find_map(|s| s.strip_prefix("VNC_PW="));
-                        status.viewer_url = build_viewer_url(pw, status.viewer_port);
+                        status.viewer_url = build_viewer_url(desktop, pw, status.viewer_port);
                     }
                 }
             }
@@ -714,7 +847,7 @@ pub async fn get_cua_status(data_dir: &Path, probe_desktop: bool) -> CuaContaine
     }
 
     if status.container == "running" && probe_desktop {
-        let probe_args = cua_exec_args(&["status", "--socket", CUA_SOCKET], CONTAINER_NAME, false);
+        let probe_args = cua_exec_args(&["status", "--socket", CUA_SOCKET], desktop.name(), false);
         match run_cmd(&rt, &probe_args, 8).await {
             Ok(_) => status.desktop_ready = true,
             Err(err) => status.desktop_error = Some(err.chars().take(240).collect()),
@@ -748,8 +881,18 @@ pub async fn execute_cua_action(
     data_dir: &Path,
     action: &str,
     workspace_dir_override: Option<String>,
+    desktop: Desktop,
 ) -> Result<CuaContainerStatus, String> {
-    let before = get_cua_status(data_dir, false).await;
+    let _lease = if action == "pull" {
+        None
+    } else {
+        Some(
+            desktop
+                .try_lock(data_dir)?
+                .ok_or_else(|| "This desktop is reserved by an agent session.".to_string())?,
+        )
+    };
+    let before = desktop_status(data_dir, false, desktop).await;
     let Some(rt) = before.runtime.clone() else {
         return Err(before
             .problem
@@ -759,6 +902,9 @@ pub async fn execute_cua_action(
         return Err(format!("Start the {rt} daemon first."));
     }
 
+    if before.container != "missing" && !before.managed && action != "pull" {
+        return Err("Refusing to modify a container not managed by Zero Code.".into());
+    }
     match action {
         "pull" => {
             let pull_args = vec!["pull".to_string(), base_image_ref()];
@@ -784,50 +930,48 @@ pub async fn execute_cua_action(
                 let rm_args = vec![
                     "rm".to_string(),
                     "-f".to_string(),
-                    CONTAINER_NAME.to_string(),
+                    desktop.name().to_string(),
                 ];
                 run_cmd(&rt, &rm_args, 60).await?;
             }
         }
         "stop" => {
             if before.container == "running" {
-                let stop_args = vec!["stop".to_string(), CONTAINER_NAME.to_string()];
+                let stop_args = vec!["stop".to_string(), desktop.name().to_string()];
                 run_cmd(&rt, &stop_args, 60).await?;
             }
         }
-        "start" if before.container == "stopped" => {
-            let start_args = vec!["start".to_string(), CONTAINER_NAME.to_string()];
+        "start" | "run" if before.container == "running" => {}
+        "restart" if before.container != "missing" => {
+            run_cmd(&rt, &["restart".into(), desktop.name().into()], 60).await?;
+        }
+        "start" | "run" if before.container == "stopped" => {
+            let start_args = vec!["start".to_string(), desktop.name().to_string()];
             run_cmd(&rt, &start_args, 60).await?;
         }
         "run" | "start" => {
             if !before.image {
                 return Err("Prepare the TryCua desktop image first (action: 'pull').".to_string());
             }
-            if before.container != "missing" {
-                let rm_args = vec![
-                    "rm".to_string(),
-                    "-f".to_string(),
-                    CONTAINER_NAME.to_string(),
-                ];
-                let _ = run_cmd(&rt, &rm_args, 60).await;
-            }
             let ws_dir = workspace_dir_override
                 .map(PathBuf::from)
-                .unwrap_or_else(|| data_dir.join("vm-home"));
+                .unwrap_or_else(|| data_dir.join(desktop.workspace()));
             fs::create_dir_all(&ws_dir).map_err(|e| e.to_string())?;
 
             let mut pw_bytes = [0u8; 6];
             rand::thread_rng().fill_bytes(&mut pw_bytes);
             let password = URL_SAFE_NO_PAD.encode(pw_bytes);
-            let port = host_viewer_port();
+            let port = desktop.port();
 
             let mut run_args = vec![
                 "run".to_string(),
                 "-d".to_string(),
+                "--restart".to_string(),
+                "unless-stopped".to_string(),
                 "--name".to_string(),
-                CONTAINER_NAME.to_string(),
+                desktop.name().to_string(),
                 "--hostname".to_string(),
-                CONTAINER_NAME.to_string(),
+                desktop.name().to_string(),
                 "--security-opt".to_string(),
                 "seccomp=unconfined".to_string(),
                 "--label".to_string(),
@@ -875,11 +1019,18 @@ pub async fn execute_cua_action(
         other => return Err(format!("Unsupported CUA action: {other}")),
     }
 
-    Ok(get_cua_status(data_dir, true).await)
+    Ok(desktop_status(data_dir, true, desktop).await)
 }
 
 pub async fn capture_cua_frame(data_dir: &Path) -> Result<serde_json::Value, String> {
-    let status = get_cua_status(data_dir, false).await;
+    capture_desktop_frame(data_dir, Desktop::Primary).await
+}
+
+async fn capture_desktop_frame(
+    data_dir: &Path,
+    desktop: Desktop,
+) -> Result<serde_json::Value, String> {
+    let status = desktop_status(data_dir, false, desktop).await;
     let Some(rt) = status.runtime else {
         return Err("No container runtime available.".to_string());
     };
@@ -898,14 +1049,14 @@ pub async fn capture_cua_frame(data_dir: &Path) -> Result<serde_json::Value, Str
             "--screenshot-out-file",
             shot_path,
         ],
-        CONTAINER_NAME,
+        desktop.name(),
         false,
     );
     run_cmd(&rt, &call_args, 25).await?;
 
     let b64_args = vec![
         "exec".to_string(),
-        CONTAINER_NAME.to_string(),
+        desktop.name().to_string(),
         "base64".to_string(),
         "-w0".to_string(),
         shot_path.to_string(),
@@ -924,20 +1075,10 @@ pub async fn capture_cua_frame(data_dir: &Path) -> Result<serde_json::Value, Str
     }))
 }
 
-pub async fn resolve_cua_mcp_server(
-    data_dir: &Path,
-    workspace_cwd: Option<&str>,
-) -> Option<AcpMcpServerSpec> {
-    let status = get_cua_status(data_dir, false).await;
-    let rt = status.runtime?;
-    if status.container != "running" {
-        return None;
-    }
-    let cwd = workspace_cwd
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(VM_WORKSPACE_GUEST);
-    let args = vec![
+impl DesktopLease {
+    pub fn mcp_server(&self, workspace_cwd: &str) -> AcpMcpServerSpec {
+        let cwd = workspace_cwd.trim();
+        let args = vec![
         "exec".to_string(),
         "-i".to_string(),
         "-u".to_string(),
@@ -952,7 +1093,7 @@ pub async fn resolve_cua_mcp_server(
         "CUA_DRIVER_RS_TELEMETRY_ENABLED=0".to_string(),
         "-e".to_string(),
         format!("ZC_WORKSPACE_CWD={cwd}"),
-        CONTAINER_NAME.to_string(),
+        self.desktop.name().to_string(),
         "sh".to_string(),
         "-c".to_string(),
         format!(
@@ -962,17 +1103,20 @@ pub async fn resolve_cua_mcp_server(
         "--socket".to_string(),
         CUA_SOCKET.to_string(),
     ];
-    Some(AcpMcpServerSpec {
-        name: "trycua-desktop".to_string(),
-        command: rt,
-        args,
-        env: Vec::new(),
-    })
+        AcpMcpServerSpec {
+            name: "trycua-desktop".to_string(),
+            command: self.runtime.clone(),
+            args,
+            env: Vec::new(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
 pub struct StatusQuery {
     probe: Option<String>,
+    #[serde(default)]
+    desktop: Desktop,
 }
 
 pub async fn handle_cua_status(
@@ -980,7 +1124,7 @@ pub async fn handle_cua_status(
     Query(q): Query<StatusQuery>,
 ) -> Response {
     let probe = q.probe.as_deref() != Some("0");
-    let status = get_cua_status(&state.data_dir, probe).await;
+    let status = desktop_status(&state.data_dir, probe, q.desktop).await;
     Json(serde_json::json!({ "status": status })).into_response()
 }
 
@@ -989,13 +1133,22 @@ pub async fn handle_cua_status(
 pub struct ActionBody {
     action: String,
     workspace_dir: Option<String>,
+    #[serde(default)]
+    desktop: Desktop,
 }
 
 pub async fn handle_cua_action(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ActionBody>,
 ) -> Response {
-    match execute_cua_action(&state.data_dir, &body.action, body.workspace_dir).await {
+    match execute_cua_action(
+        &state.data_dir,
+        &body.action,
+        body.workspace_dir,
+        body.desktop,
+    )
+    .await
+    {
         Ok(status) => Json(serde_json::json!({ "status": status })).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -1005,8 +1158,11 @@ pub async fn handle_cua_action(
     }
 }
 
-pub async fn handle_cua_frame(State(state): State<Arc<AppState>>) -> Response {
-    match capture_cua_frame(&state.data_dir).await {
+pub async fn handle_cua_frame(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StatusQuery>,
+) -> Response {
+    match capture_desktop_frame(&state.data_dir, q.desktop).await {
         Ok(frame) => Json(frame).into_response(),
         Err(err) => (
             StatusCode::CONFLICT,
@@ -1020,13 +1176,15 @@ pub async fn handle_cua_frame(State(state): State<Arc<AppState>>) -> Response {
 pub struct ExecBody {
     command: String,
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    desktop: Desktop,
 }
 
 pub async fn handle_cua_exec(
     State(state): State<Arc<AppState>>,
     Json(body): Json<ExecBody>,
 ) -> Response {
-    let status = get_cua_status(&state.data_dir, false).await;
+    let status = desktop_status(&state.data_dir, false, body.desktop).await;
     let Some(rt) = status.runtime else {
         return (
             StatusCode::CONFLICT,
@@ -1052,7 +1210,7 @@ pub async fn handle_cua_exec(
         "HOME=/home/cua".to_string(),
         "-e".to_string(),
         format!("DISPLAY={DISPLAY}"),
-        CONTAINER_NAME.to_string(),
+        body.desktop.name().to_string(),
         "timeout".to_string(),
         "-k".to_string(),
         "5".to_string(),
@@ -1077,4 +1235,45 @@ pub async fn handle_cua_exec(
         }))
         .into_response(),
     }
+}
+
+/// Proxy only the configured secondary desktop over the app's origin.
+pub async fn ws_secondary_viewer(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if state.auth.read_session(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let status = desktop_status(&state.data_dir, false, Desktop::Secondary).await;
+    if !status.managed || status.container != "running" {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    upgrade.on_upgrade(|mut browser| async move {
+        let url = format!("ws://127.0.0.1:{}/websockify", Desktop::Secondary.port());
+        let Ok(Ok((mut desktop, _))) =
+            tokio::time::timeout(Duration::from_secs(5), connect_async(url)).await
+        else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                message = browser.next() => match message {
+                    Some(Ok(Message::Binary(data))) => {
+                        if desktop.send(UpstreamMessage::Binary(data)).await.is_err() { break; }
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    _ => break,
+                },
+                message = desktop.next() => match message {
+                    Some(Ok(UpstreamMessage::Binary(data))) => {
+                        if browser.send(Message::Binary(data)).await.is_err() { break; }
+                    }
+                    Some(Ok(UpstreamMessage::Ping(_) | UpstreamMessage::Pong(_))) => {}
+                    _ => break,
+                },
+            }
+        }
+    })
 }

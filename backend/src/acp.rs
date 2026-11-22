@@ -22,7 +22,11 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-use crate::{acp_sdk, cua::resolve_cua_mcp_server, AppState};
+use crate::{
+    acp_sdk,
+    cua::{allocate_desktop, DesktopAllocation, DesktopLease},
+    AppState,
+};
 
 const CODEX_ACP_PACKAGE: &str = "@agentclientprotocol/codex-acp";
 /// Pinned adapter release. The shim's behaviour moves between versions (codeg
@@ -801,7 +805,7 @@ pub async fn run_acp_agent_step(
     data_dir: &Path,
     provider: &str,
     prompt: &str,
-    enable_cua: bool,
+    desktop: Option<&DesktopLease>,
     registry: &crate::providers::ProviderRegistry,
     llm_provider: Option<&str>,
     model: Option<&str>,
@@ -842,15 +846,13 @@ pub async fn run_acp_agent_step(
     }
     let cwd = workspace_cwd.to_path_buf();
     let cwd_str = cwd.to_string_lossy().to_string();
-    let cua_mcp = if enable_cua && provider != "agy" {
-        resolve_cua_mcp_server(data_dir, Some(&cwd_str)).await
-    } else {
-        None
-    };
-    let mcp_servers = match cua_mcp {
-        Some(spec) => vec![serde_json::to_value(spec).unwrap_or_default()],
-        None => Vec::new(),
-    };
+    let mcp_servers = desktop
+        .filter(|_| provider != "agy")
+        .map(|lease| serde_json::to_value(lease.mcp_server(&cwd_str)))
+        .transpose()
+        .map_err(|err| err.to_string())?
+        .into_iter()
+        .collect::<Vec<_>>();
 
     let collected_text = Arc::new(Mutex::new(String::new()));
     let notifications = collected_text.clone();
@@ -1282,6 +1284,7 @@ struct ManagedAcpSession {
     provider: String,
     transport: tokio::sync::Mutex<Option<SessionTransport>>,
     prompt_lock: tokio::sync::Mutex<()>,
+    desktop: Mutex<Option<DesktopLease>>,
     reload: SessionReloadContext,
     materialized_model: Mutex<Option<String>>,
     subscribers: Arc<Mutex<Vec<(u64, mpsc::UnboundedSender<String>)>>>,
@@ -2374,6 +2377,7 @@ impl ManagedAcpSession {
         if let Some(transport) = self.transport.lock().await.take() {
             stop_session(transport.lease).await;
         }
+        self.desktop.lock().unwrap().take();
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -2833,8 +2837,8 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     match state.providers.resolve(llm_provider) {
                         Ok(p) => p,
                         Err(e) => {
-                            let _ =
-                                tx.send(serde_json::json!({"type":"error","message":e}).to_string());
+                            let _ = tx
+                                .send(serde_json::json!({"type":"error","message":e}).to_string());
                             continue;
                         }
                     }
@@ -2859,15 +2863,23 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                     .to_string(),
                 );
 
-                let cua_mcp = if provider != "agy" {
-                    resolve_cua_mcp_server(&state.data_dir, Some(&ws.path)).await
+                let desktop = if provider != "agy" {
+                    match allocate_desktop(&state.data_dir).await {
+                        Ok(DesktopAllocation::Reserved(lease)) => Some(lease),
+                        Ok(DesktopAllocation::Busy | DesktopAllocation::Offline) => None,
+                        Err(error) => {
+                            eprintln!("Cannot allocate chat desktop: {error}");
+                            None
+                        }
+                    }
                 } else {
                     None
                 };
-                let mcp_servers = match cua_mcp {
-                    Some(spec) => vec![serde_json::to_value(spec).unwrap_or_default()],
-                    None => Vec::new(),
-                };
+                let mcp_servers = desktop
+                    .as_ref()
+                    .map(|lease| serde_json::to_value(lease.mcp_server(&ws.path)).unwrap())
+                    .into_iter()
+                    .collect::<Vec<_>>();
                 let materialized_model = requested_model
                     .clone()
                     .or_else(|| selected_provider.as_ref().map(|p| p.default_model.clone()));
@@ -2882,13 +2894,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                         Sha256::digest(serde_json::to_vec(&selected_provider).unwrap())
                     );
                     let engine = shared_engine(
-                        key,
-                        &provider,
-                        &cmd_name,
-                        &args,
-                        &ws.path,
-                        &extra_env,
-                        &strip_env,
+                        key, &provider, &cmd_name, &args, &ws.path, &extra_env, &strip_env,
                     )
                     .await?;
                     engine
@@ -2995,6 +3001,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                             lease,
                         })),
                         prompt_lock: tokio::sync::Mutex::new(()),
+                        desktop: Mutex::new(desktop),
                         reload: SessionReloadContext {
                             data_dir: state.data_dir.clone(),
                             provider: selected_provider.clone(),
@@ -3427,7 +3434,10 @@ mod tests {
         // "skip prompts" flag, exactly as its ACP docs describe.
         assert_eq!(
             agy_acp_args(None, true),
-            vec!["acp".to_string(), "--dangerously-skip-permissions".to_string()]
+            vec![
+                "acp".to_string(),
+                "--dangerously-skip-permissions".to_string()
+            ]
         );
         // Opting out leaves the documented registration untouched and lets
         // AGY's own permission preset decide.

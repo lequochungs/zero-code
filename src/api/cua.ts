@@ -1,5 +1,6 @@
 import type {
   CuaContainerStatus,
+  CuaDesktop,
   CuaExecResponse,
   CuaFrameResponse,
   CuaLifecycleAction,
@@ -31,30 +32,37 @@ async function request<T>(
 
 export function fetchCuaStatus(
   probe = true,
+  desktop: CuaDesktop = "primary",
 ): Promise<{ status: CuaContainerStatus }> {
-  return request(`/api/cua/status?probe=${probe ? "1" : "0"}`);
+  return request(
+    `/api/cua/status?probe=${probe ? "1" : "0"}&desktop=${desktop}`,
+  );
 }
 
 export function runCuaAction(
   action: CuaLifecycleAction,
   workspaceDir?: string,
+  desktop: CuaDesktop = "primary",
 ): Promise<{ status: CuaContainerStatus }> {
   return request("/api/cua/action", {
     method: "POST",
-    body: { action, workspaceDir },
+    body: { action, workspaceDir, desktop },
   });
 }
 
-export function fetchCuaFrame(): Promise<CuaFrameResponse> {
-  return request("/api/cua/frame");
+export function fetchCuaFrame(
+  desktop: CuaDesktop = "primary",
+): Promise<CuaFrameResponse> {
+  return request(`/api/cua/frame?desktop=${desktop}`);
 }
 
 export function execCuaCommand(
   command: string,
   timeoutSeconds = 60,
+  desktop: CuaDesktop = "primary",
 ): Promise<CuaExecResponse> {
   return request("/api/cua/exec", {
     method: "POST",
-    body: { command, timeout_seconds: timeoutSeconds },
+    body: { command, timeout_seconds: timeoutSeconds, desktop },
   });
 }

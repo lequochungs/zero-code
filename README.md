@@ -410,19 +410,28 @@ in one `IN (...)`, status counts), so a 100-run table is still one round-trip.
 
 ## TryCua Desktop VM & Computer Use
 
-Zero Code integrates TryCua to give agents a complete, isolated Linux desktop
-environment (`zero-code-computer`) running XFCE and `cua-driver` inside a Docker or
-Podman container:
+Zero Code integrates TryCua to give agents isolated Linux desktop
+environments (`zero-code-computer` and `zero-code-computer-2`) running XFCE and
+`cua-driver` in separate Docker or Podman containers.
 
 1. **Container Lifecycle**: Controlled directly via `/api/cua/*` endpoints or the
-   Desktop UI panel (Pull, Start, Stop, Restart, Remove).
+   Desktop UI panel (Pull, Start, Stop, Restart, Remove). Select **Desktop 2**
+   in that panel to start or view the second container. The APIs default to
+   Desktop 1; use `?desktop=secondary` for status/frame or `"desktop": "secondary"`
+   in action/exec request bodies.
 2. **Agent Computer Use**: When an agent node defines `computer_use = "container"`,
    the engine launches the `zero-code-cua-mcp` wrapper and attaches it to the ACP session
    as the `trycua-desktop` MCP server. The agent gains tools to inspect the desktop,
-   move the mouse, type text, take screenshots, and run shell commands in the container.
+   move the mouse, type text, and take screenshots in the container. Zero Code
+   assigns the first ready, unreserved desktop and keeps it for that workflow
+   step or live Codex chat session. Workflows wait if all running desktops are
+   reserved. Chat can still open without CUA when both are reserved; close a live
+   session and reconnect to request a free desktop.
 3. **Interactive noVNC Viewer**: The `/chat` workspace and canvas drawer embed a
    native `@novnc/novnc` RFB canvas component (`CuaVncViewer`) connecting to websockify
-   on port `6081` (`ZC_CUA_VIEWER_PORT`). It supports remote clipboard synchronization,
+   on port `6081` (`ZC_CUA_VIEWER_PORT`) for Desktop 1. Desktop 2 uses
+   `ZC_CUA_SECONDARY_VIEWER_PORT` (normally `6082`) through the authenticated
+   `/ws/cua/secondary` route. The viewer supports remote clipboard synchronization,
    canvas scaling, Ctrl+Alt+Del signaling, and automatic reconnection.
 4. **Rich Bubble Images**: Markdown image references emitted by agents (e.g.
    `[screenshot.png](path/to/screenshot.png)`) are resolved by `/api/workspaces/:id/raw`

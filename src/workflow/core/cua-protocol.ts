@@ -1,3 +1,5 @@
+export type CuaDesktop = "primary" | "secondary";
+
 export type CuaRuntime = "docker" | "podman";
 
 export type CuaLifecycleAction = "pull" | "run" | "start" | "stop" | "remove";
