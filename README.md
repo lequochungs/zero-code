@@ -462,7 +462,7 @@ All configuration is handled through environment variables:
 | `ZC_MAX_AGENT_SESSIONS`       | unset (unlimited)                             | Optional per-server cap on concurrent live agent conversations |
 | `AGY_*`, `ANTIGRAVITY_*`      | unset                                         | Owned by `agy`; zero-code sets none and strips them from the adapter |
 | `INITIAL_AGENT_MODE`          | `agent-full-access`                           | Default permission preset for ACP agent sessions              |
-| `WORKFLOW_AGENT_AUTO_APPROVE` | unset                                         | Set to `1` to auto-approve tool permissions in headless runs  |
+| `WORKFLOW_AGENT_AUTO_APPROVE` | `1`                                           | Headless workflow steps answer permission requests with Allow; `0` denies them |
 | `WORKFLOW_AGENT_SIMULATE`     | unset                                         | Set to `1` to mock agent responses deterministically offline  |
 | `WORKFLOW_MAX_CONCURRENT_AGENTS` | `2` (persisted)                            | Shared workflow agent limit; excess nodes queue; chat excluded |
 | `ZC_CUA_VIEWER_PORT`          | `6081`                                        | Host port mapped to the TryCua websockify noVNC server        |
@@ -583,10 +583,10 @@ same trade-off you make with the CLI's Turbo preset, and AGY's own
 
 Set `AGY_ACP_SKIP_PERMISSIONS=0` to opt out: AGY then follows its own permission
 preset, requests reach the UI, and a turn pauses until you answer — exactly like
-the CLI. Headless workflow steps have no UI to answer with, so they need
-`WORKFLOW_AGENT_AUTO_APPROVE=1` (our equivalent of clicking Allow) whenever
-approvals are enabled; otherwise the request is denied and the step fails with
-the agent's own error.
+the CLI. Headless workflow steps have no UI to answer with, so they approve every
+permission request themselves (`WORKFLOW_AGENT_AUTO_APPROVE=0` restores
+deny-by-default, and a step that needs approval then fails with the agent's own
+error).
 
 `initialize` identifies the client honestly (`zero-code-rust`) and sends an
 empty capability set to AGY. The JetBrains Air session-index capability is a

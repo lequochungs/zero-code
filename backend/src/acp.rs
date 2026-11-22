@@ -887,10 +887,7 @@ pub async fn run_acp_agent_step(
                                 responder: agent_client_protocol::v1::Responder<
                     serde_json::Value,
                 >| {
-                    let selected = workflow_permission_option(
-                        &params,
-                        env::var("WORKFLOW_AGENT_AUTO_APPROVE").as_deref() == Ok("1"),
-                    );
+                    let selected = workflow_permission_option(&params, workflow_auto_approves());
                     let _ = responder.respond(permission_outcome(selected.as_deref()));
                 },
                 on_exit: |_: String| {},
@@ -1021,6 +1018,22 @@ async fn finish_workflow_turn<T>(
 
     client.shutdown().await;
     result
+}
+
+/// Whether a headless workflow step answers a permission request with "allow".
+///
+/// A workflow step has no UI to ask, so it approves by default — that is the
+/// only way an agent node can edit files or run commands. Operators who want
+/// the old deny-by-default behaviour set `WORKFLOW_AGENT_AUTO_APPROVE=0`.
+fn auto_approve_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("false") | Some("no") | Some("off")
+    )
+}
+
+fn workflow_auto_approves() -> bool {
+    auto_approve_enabled(env::var("WORKFLOW_AGENT_AUTO_APPROVE").ok().as_deref())
 }
 
 fn workflow_permission_option(params: &serde_json::Value, auto_approve: bool) -> Option<String> {
@@ -3757,6 +3770,17 @@ mod tests {
             "end_turn"
         )
         .is_none());
+    }
+
+    #[test]
+    fn workflow_steps_approve_by_default() {
+        use super::*;
+        assert!(auto_approve_enabled(None));
+        assert!(auto_approve_enabled(Some("1")));
+        assert!(auto_approve_enabled(Some("yes")));
+        assert!(!auto_approve_enabled(Some("0")));
+        assert!(!auto_approve_enabled(Some(" false ")));
+        assert!(!auto_approve_enabled(Some("off")));
     }
 
     #[test]

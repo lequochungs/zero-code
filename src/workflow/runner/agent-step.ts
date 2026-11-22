@@ -18,6 +18,15 @@ export interface AgentStepResult {
 
 const DEFAULT_TIMEOUT_MINUTES = 30;
 
+/**
+ * Workflow steps run headless, so they approve tool requests by default; only
+ * an explicit `WORKFLOW_AGENT_AUTO_APPROVE=0` turns that into a denial.
+ */
+function autoApproveEnabled(raw: string | undefined): boolean {
+  const value = (raw ?? "").trim().toLowerCase();
+  return !["0", "false", "no", "off"].includes(value);
+}
+
 function isSimulation(node: AgentNode): boolean {
   return (
     node.provider === "simulate" || process.env.WORKFLOW_AGENT_SIMULATE === "1"
@@ -60,9 +69,10 @@ function simulate(
  * current working directory, sends the rendered prompt and collects the agent
  * message chunks into `output.text`.
  *
- * Permission requests are denied unless `WORKFLOW_AGENT_AUTO_APPROVE=1`, in
- * which case the first `allow_*` option is selected. Set `provider = "simulate"`
- * (or `WORKFLOW_AGENT_SIMULATE=1`) for deterministic offline runs.
+ * A headless step has no UI to ask, so permission requests are answered with
+ * the first `allow_*` option by default; `WORKFLOW_AGENT_AUTO_APPROVE=0` makes
+ * it deny instead. Set `provider = "simulate"` (or `WORKFLOW_AGENT_SIMULATE=1`)
+ * for deterministic offline runs.
  */
 export async function executeAgentStep(
   node: AgentNode,
@@ -84,7 +94,9 @@ export async function executeAgentStep(
     };
   }
 
-  const autoApprove = process.env.WORKFLOW_AGENT_AUTO_APPROVE === "1";
+  const autoApprove = autoApproveEnabled(
+    process.env.WORKFLOW_AGENT_AUTO_APPROVE,
+  );
   const timeoutMs =
     (node.budget?.max_minutes ?? DEFAULT_TIMEOUT_MINUTES) * 60_000;
 

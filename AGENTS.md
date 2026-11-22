@@ -71,8 +71,9 @@ before committing.
   the app runs AGY in full-permission mode by default
   (`AGY_ACP_SKIP_PERMISSIONS=0` opts out, `WORKFLOW_ACP_AGY_CMD` replaces the
   command line, `AGY_ACP_ARGS` appends extra flags). With approvals enabled the
-  requests reach the UI and pause the turn, and headless workflow steps need
-  `WORKFLOW_AGENT_AUTO_APPROVE=1` to answer them. `initialize` sends an honest `clientInfo` and an empty capability set to
+  requests reach the UI and pause the turn. Headless workflow steps have no UI,
+  so they approve every permission request themselves
+  (`WORKFLOW_AGENT_AUTO_APPROVE=0` restores deny-by-default). `initialize` sends an honest `clientInfo` and an empty capability set to
   AGY (the JetBrains Air `sessionIndex` capability is `codex-acp`-only), since
   Antigravity scopes some models to specific editor clients and impersonating
   one is out of bounds. The backend also sets no `AGY_LLM_GATEWAY_*` variables,
