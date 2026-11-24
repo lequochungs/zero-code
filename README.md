@@ -787,6 +787,51 @@ npm run auth -- <username> <password>
 
 ## API Reference
 
+### HTTP workflows
+
+To call a workflow from another app, choose **HTTP Request** on the Trigger,
+then enable **HTTP Response** on the End node of each response branch. The
+JSON request body is available as `trigger.data`. For a chat workflow, use
+`{{ trigger.data.message }}` in the LLM prompt, set the LLM node ID to
+`answer`, and set the End response body to
+`{"reply":"{{ nodes.answer.output.text }}"}`.
+
+The [plan advisor example](examples/http-plan-advisor.toml) accepts
+`{"message":"We are two people on a $12 budget.","seats":2,"budget_usd":12}`
+at `/hooks/http/plan-advisor`. It uses the catalog to return the plan, price,
+and seat limit separately from the LLM's text. Set your OpenAI-compatible
+provider as the default and sync its model catalog. The example uses
+`gpt-6-luna`; if your provider publishes a different model, update the LLM node
+before saving.
+
+Save and enable the workflow, then select the Trigger and click **Create token**.
+Copy the token to the calling backend's secret store. It is shown once; Zero
+Code stores its hash. **Rotate token** and **Revoke token** immediately disable
+the old token, including access to runs started with it.
+
+```sh
+curl -sS -X POST 'https://zero-code.example/hooks/http/tu-van?wait=20' \
+  -H "Authorization: Bearer $WORKFLOW_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"message":"Which plan should I choose?"}'
+```
+
+- `wait` is 0–30 seconds (default 30). `wait=0` starts a run and returns `202`
+  immediately. A run that is still running when the wait expires, or is
+  waiting for approval, also returns `202` with `run_id`, `status`, and a
+  `result_url`. Poll that URL with `GET` and the same bearer token, honoring
+  `Retry-After`. Polling never starts another run.
+- A finished run returns the End node's JSON, HTTP status, and configured
+  headers on either request. End defaults to `200` for workflow success and
+  `500` for workflow failure. The supported custom statuses are `200–299`
+  (except `202`) and `400–599`; `204` and `205` have no body. Custom headers
+  are limited to `Content-Language`, `Retry-After`, and `X-Workflow-*`
+  (except the server's `X-Workflow-Run-Id`). Header values can use templates.
+- The bearer token grants access only to this workflow's HTTP trigger and to
+  results for runs created with this token. The editor and existing `/api`
+  routes continue to require the Zero Code login session. Keep the token off
+  the browser, use HTTPS, and treat request payloads as untrusted input.
+
 ### REST Endpoints
 
 | Method   | Path                                | Description                                             |

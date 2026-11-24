@@ -1,0 +1,69 @@
+schema = "zero-code/workflow@1"
+id = "plan-advisor"
+name = "Plan advisor — live chat pilot"
+enabled = true
+
+[[nodes]]
+id = "request"
+type = "trigger"
+connector = "http"
+event = "http.request"
+ui = { x = 0, y = 0 }
+
+[[nodes]]
+id = "valid_request"
+type = "condition"
+expr = '$type(trigger.data.message) = "string" and $type(trigger.data.seats) = "number" and $type(trigger.data.budget_usd) = "number" and trigger.data.seats > 0 and trigger.data.budget_usd >= 0'
+ui = { x = 260, y = 0 }
+
+[[nodes]]
+id = "catalog"
+type = "const"
+values = { starter = { price_usd = 9, max_seats = 3 }, team = { price_usd = 29, max_seats = 15 } }
+ui = { x = 520, y = -60 }
+
+[[nodes]]
+id = "answer"
+type = "llm"
+provider = "default"
+model = "gpt-6-luna"
+system_prompt = "Write one sentence acknowledging what the customer needs. Do not name a plan or state prices, limits, or quantities; the app will show the verified recommendation separately. Example: I can help you find an option that fits your team and budget."
+prompt = '''
+Customer: {{ trigger.data.message }}
+Seats: {{ trigger.data.seats }}; monthly budget USD: {{ trigger.data.budget_usd }}.
+Summarize the goal of balancing team access and monthly budget.
+'''
+ui = { x = 780, y = -60 }
+
+[[nodes]]
+id = "reply"
+type = "end"
+http_response = { status = 200, headers = { Content-Language = "en", X-Workflow-Case = "plan-advisor" } }
+output = { reply = "{{ nodes.answer.output.text }}", plan = '{{ trigger.data.seats <= nodes.catalog.output.starter.max_seats and trigger.data.budget_usd >= nodes.catalog.output.starter.price_usd ? "Starter" : trigger.data.seats <= nodes.catalog.output.team.max_seats and trigger.data.budget_usd >= nodes.catalog.output.team.price_usd ? "Team" : "No plan fits" }}', monthly_price_usd = '{{ trigger.data.seats <= nodes.catalog.output.starter.max_seats and trigger.data.budget_usd >= nodes.catalog.output.starter.price_usd ? nodes.catalog.output.starter.price_usd : trigger.data.seats <= nodes.catalog.output.team.max_seats and trigger.data.budget_usd >= nodes.catalog.output.team.price_usd ? nodes.catalog.output.team.price_usd : "" }}', max_seats = '{{ trigger.data.seats <= nodes.catalog.output.starter.max_seats and trigger.data.budget_usd >= nodes.catalog.output.starter.price_usd ? nodes.catalog.output.starter.max_seats : trigger.data.seats <= nodes.catalog.output.team.max_seats and trigger.data.budget_usd >= nodes.catalog.output.team.price_usd ? nodes.catalog.output.team.max_seats : "" }}' }
+ui = { x = 1040, y = -60 }
+
+[[nodes]]
+id = "invalid_request"
+type = "end"
+status = "failed"
+http_response = { status = 422 }
+output = { error = "Send a message, a positive seat count, and a non-negative monthly budget." }
+ui = { x = 520, y = 155 }
+
+[[edges]]
+from = "request"
+to = "valid_request"
+[[edges]]
+from = "valid_request"
+to = "catalog"
+when = "true"
+[[edges]]
+from = "valid_request"
+to = "invalid_request"
+when = "false"
+[[edges]]
+from = "catalog"
+to = "answer"
+[[edges]]
+from = "answer"
+to = "reply"

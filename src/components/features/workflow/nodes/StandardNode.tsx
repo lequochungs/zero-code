@@ -177,6 +177,12 @@ export function StandardNode(props: NodeProps) {
   };
 
   const meta = getNodeVisualMeta(node.type);
+  const categoryLabel =
+    node.type === "end" && node.http_response
+      ? "HTTP RESPONSE"
+      : node.type === "trigger" && node.connector === "http"
+        ? "HTTP REQUEST"
+        : meta.categoryLabel;
 
   // Extract primary subtitle and parameters
   let subtitle = "";
@@ -251,7 +257,9 @@ export function StandardNode(props: NodeProps) {
       chips.push({ label: "question", value: node.prompt.slice(0, 50) });
     }
   } else if (node.type === "end") {
-    subtitle = `Terminates (${node.status || "success"})`;
+    subtitle = node.http_response
+      ? `HTTP ${node.http_response.status ?? (node.status === "failed" ? 500 : 200)}`
+      : `Terminates (${node.status || "success"})`;
   }
 
   // Execution state rings
@@ -352,7 +360,7 @@ export function StandardNode(props: NodeProps) {
             </button>
           </div>
           <p className="truncate text-[10px] text-neutral-400 max-w-[100px]">
-            {meta.categoryLabel}
+            {categoryLabel}
           </p>
         </div>
 
@@ -490,7 +498,7 @@ export function StandardNode(props: NodeProps) {
               <Trash2 className="h-3 w-3" />
             </button>
             <span className="rounded-full bg-neutral-800/80 px-2 py-0.5 text-[9px] font-semibold tracking-wider text-neutral-300">
-              {meta.categoryLabel}
+              {categoryLabel}
             </span>
           </div>
           <p className="truncate text-[11px] text-neutral-400 mt-0.5">

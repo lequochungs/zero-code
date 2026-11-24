@@ -130,6 +130,10 @@ export interface EndNode extends BaseNode {
   type: "end";
   status?: "success" | "failed" | "cancelled";
   output?: Record<string, unknown>;
+  http_response?: {
+    status?: number;
+    headers?: Record<string, string>;
+  };
 }
 
 export interface ParallelNode extends BaseNode {

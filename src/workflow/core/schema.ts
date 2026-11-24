@@ -134,10 +134,35 @@ export const LoopNodeSchema = BaseNodeSchema.extend({
   body: z.array(z.string().min(1)).min(1, "Loop body must contain a node"),
 });
 
+export const HttpResponseSchema = z.object({
+  status: z
+    .number()
+    .int()
+    .refine(
+      (status) =>
+        (status >= 200 && status <= 299 && status !== 202) ||
+        (status >= 400 && status <= 599),
+      "Use HTTP status 200–299 (except 202) or 400–599",
+    )
+    .optional(),
+  headers: z
+    .record(
+      z
+        .string()
+        .regex(
+          /^(?:content-language|retry-after|x-workflow-(?!run-id$)[!#$%&'*+.^_`|~0-9a-z-]+)$/i,
+          "Use Content-Language, Retry-After, or X-Workflow-*",
+        ),
+      z.string(),
+    )
+    .optional(),
+});
+
 export const EndNodeSchema = BaseNodeSchema.extend({
   type: z.literal("end"),
   status: z.enum(["success", "failed", "cancelled"]).default("success"),
   output: z.record(z.string(), z.unknown()).optional(),
+  http_response: HttpResponseSchema.optional(),
 });
 
 export const ParallelNodeSchema = BaseNodeSchema.extend({

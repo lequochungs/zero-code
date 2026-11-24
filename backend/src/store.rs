@@ -193,6 +193,18 @@ impl WorkflowStore {
               resource_key TEXT PRIMARY KEY,
               run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS workflow_http_tokens (
+              workflow_id TEXT PRIMARY KEY REFERENCES workflows(id) ON DELETE CASCADE,
+              token_id TEXT NOT NULL,
+              digest BLOB NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS workflow_http_runs (
+              run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+              token_id TEXT NOT NULL,
+              response TEXT
+            );
             CREATE TABLE IF NOT EXISTS run_retry_attempts (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -617,6 +629,27 @@ impl WorkflowStore {
         item_key: Option<&str>,
         require_enabled: bool,
     ) -> Result<String, String> {
+        self.create_claimed_run_with_http(
+            workflow_id,
+            version,
+            by,
+            payload,
+            item_key,
+            require_enabled,
+            None,
+        )
+    }
+
+    pub fn create_claimed_run_with_http(
+        &self,
+        workflow_id: &str,
+        version: i64,
+        by: &str,
+        payload: &serde_json::Value,
+        item_key: Option<&str>,
+        require_enabled: bool,
+        token_id: Option<&str>,
+    ) -> Result<String, String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -641,8 +674,75 @@ impl WorkflowStore {
         }
         let id = format!("run_{}", uuid::Uuid::new_v4());
         tx.execute("INSERT INTO runs (id,workflow_id,workflow_version,status,item_key,triggered_by,trigger_payload,started_at,agent_queue_managed) VALUES (?1,?2,?3,'running',?4,?5,?6,?7,1)",params![id,workflow_id,version,item_key,by,payload.to_string(),now_ms()]).map_err(|e| e.to_string())?;
+        if let Some(token_id) = token_id {
+            let inserted = tx
+                .execute(
+                    "INSERT INTO workflow_http_runs(run_id,token_id)
+                 SELECT ?1,token_id FROM workflow_http_tokens WHERE workflow_id=?2 AND token_id=?3",
+                    params![id, workflow_id, token_id],
+                )
+                .map_err(|e| e.to_string())?;
+            if inserted == 0 {
+                return Err("HTTP token has been revoked".into());
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(id)
+    }
+
+    pub fn set_http_token(
+        &self,
+        workflow_id: &str,
+        token: Option<(&str, &[u8])>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some((id, digest)) = token {
+            conn.execute(
+                "INSERT INTO workflow_http_tokens(workflow_id,token_id,digest) VALUES (?1,?2,?3)
+                 ON CONFLICT(workflow_id) DO UPDATE SET token_id=excluded.token_id,digest=excluded.digest",
+                params![workflow_id, id, digest],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM workflow_http_tokens WHERE workflow_id=?1",
+                [workflow_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn http_token_id(
+        &self,
+        workflow_id: &str,
+        digest: Option<&[u8]>,
+    ) -> rusqlite::Result<Option<String>> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT token_id FROM workflow_http_tokens WHERE workflow_id=?1 AND (?2 IS NULL OR digest=?2)",
+            params![workflow_id, digest], |row| row.get(0),
+        ).optional()
+    }
+
+    pub fn http_run_result(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        token_id: &str,
+    ) -> rusqlite::Result<Option<(String, Option<String>)>> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT r.status, CASE WHEN r.status IN ('succeeded','failed') AND r.error IS NULL THEN h.response END
+             FROM runs r JOIN workflow_http_runs h ON r.id=h.run_id
+             JOIN workflow_http_tokens t ON t.workflow_id=r.workflow_id AND t.token_id=h.token_id
+             WHERE r.workflow_id=?1 AND r.id=?2 AND h.token_id=?3",
+            params![workflow_id, run_id, token_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()
+    }
+
+    pub fn set_http_run_response(&self, run_id: &str, response: &str) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE workflow_http_runs SET response=?2 WHERE run_id=?1",
+            params![run_id, response],
+        )?;
+        Ok(())
     }
 
     pub fn update_run_status(&self, run_id: &str, status: &str, error: Option<&str>) {
@@ -758,6 +858,11 @@ impl WorkflowStore {
             "UPDATE runs SET status='running',error=NULL,finished_at=NULL,agent_queue_managed=1 WHERE id=?1",
             params![run_id],
         ).map_err(|e| e.to_string())?;
+        tx.execute(
+            "UPDATE workflow_http_runs SET response=NULL WHERE run_id=?1",
+            [run_id],
+        )
+        .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
     }
 

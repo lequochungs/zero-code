@@ -498,6 +498,8 @@ export default function WorkflowEditorPage() {
           key={selectedNode?.id}
           node={selectedNode}
           allNodes={workflow.nodes}
+          workflowId={workflow.id}
+          dirty={isDirty}
           onUpdateNode={handleUpdateNode}
           onDeleteNode={handleDeleteNode}
           onClose={() => setSelectedNode(null)}

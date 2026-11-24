@@ -12,10 +12,13 @@ import { ActionParameters } from "./ActionParameters";
 import { ConstValueField } from "./ConstValueField";
 import { JsonObjectField } from "./JsonObjectField";
 import { VariablePicker } from "./VariablePicker";
+import { HttpTriggerSettings } from "./HttpTriggerSettings";
 
 interface WorkflowPropertiesPanelProps {
   node: WorkflowNode | null;
   allNodes: WorkflowNode[];
+  workflowId: string;
+  dirty: boolean;
   onUpdateNode: (updated: WorkflowNode) => void;
   onDeleteNode: (nodeId: string) => void;
   onClose: () => void;
@@ -242,6 +245,8 @@ function ConstVariableEditor({
 export function WorkflowPropertiesPanel({
   node,
   allNodes,
+  workflowId,
+  dirty,
   onUpdateNode,
   onDeleteNode,
   onClose,
@@ -672,7 +677,11 @@ export function WorkflowPropertiesPanel({
               </div>
             )}
 
-            {node.connector !== "manual" &&
+            {node.connector === "http" && (
+              <HttpTriggerSettings workflowId={workflowId} dirty={dirty} />
+            )}
+            {node.connector !== "http" &&
+              node.connector !== "manual" &&
               node.connector !== "cron" &&
               node.connector !== "github" && (
                 <div className="space-y-2 pt-2 border-t border-neutral-800">
@@ -1353,11 +1362,78 @@ export function WorkflowPropertiesPanel({
               </select>
             </div>
             <JsonObjectField
-              label="End payload"
+              label={node.http_response ? "HTTP response body" : "End payload"}
               value={node.output}
               onChange={(output) => updateField("output", output)}
               description="Optional JSON returned by the workflow, including links or result fields."
             />
+            <fieldset className="space-y-2 rounded border border-neutral-800 p-2">
+              <legend className="px-1 font-medium text-neutral-300">
+                HTTP Response
+              </legend>
+              <div className="flex items-center gap-2">
+                <input
+                  id="node-http-response"
+                  type="checkbox"
+                  checked={!!node.http_response}
+                  onChange={(event) =>
+                    updateField(
+                      "http_response",
+                      event.target.checked ? {} : undefined,
+                    )
+                  }
+                />
+                <label htmlFor="node-http-response">
+                  Return this End payload to the HTTP caller
+                </label>
+              </div>
+              {node.http_response && (
+                <>
+                  <label htmlFor="node-http-status" className="block">
+                    HTTP status code
+                  </label>
+                  <input
+                    id="node-http-status"
+                    type="number"
+                    min={200}
+                    max={599}
+                    step={1}
+                    aria-describedby="node-http-status-help"
+                    value={node.http_response.status ?? ""}
+                    placeholder={node.status === "failed" ? "500" : "200"}
+                    onChange={(event) =>
+                      updateField("http_response", {
+                        ...node.http_response,
+                        status:
+                          event.target.value === ""
+                            ? undefined
+                            : event.target.valueAsNumber,
+                      })
+                    }
+                    className="w-full rounded border border-neutral-700 bg-neutral-950 px-2.5 py-1.5 text-neutral-200"
+                  />
+                  <p
+                    id="node-http-status-help"
+                    className="text-[11px] text-neutral-400"
+                  >
+                    Defaults to 200 for Success and 500 for Failed. Use 200–299
+                    (except 202) or 400–599. 204 and 205 return no body.
+                  </p>
+                  <JsonObjectField
+                    key={`${node.id}-http-headers`}
+                    label="HTTP response headers"
+                    value={node.http_response.headers}
+                    onChange={(headers) =>
+                      updateField("http_response", {
+                        ...node.http_response,
+                        headers,
+                      })
+                    }
+                    description="Use string values. Allowed: Content-Language, Retry-After, and X-Workflow-* (except X-Workflow-Run-Id)."
+                  />
+                </>
+              )}
+            </fieldset>
           </div>
         )}
       </div>

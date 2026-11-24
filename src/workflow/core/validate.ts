@@ -1,4 +1,5 @@
 import jsonataLib from "jsonata";
+import { HttpResponseSchema } from "./schema.ts";
 const jsonata =
   typeof jsonataLib === "function"
     ? jsonataLib
@@ -185,6 +186,47 @@ export function validateWorkflow(workflow: Workflow): ValidationResult {
           path: `nodes.${node.id}`,
         });
       }
+    }
+    if (triggers[0].connector === "http") {
+      const topLevel = new Set([triggerId]);
+      const pending = [triggerId];
+      while (pending.length) {
+        const from = pending.pop();
+        for (const edge of edges) {
+          if (edge.from === from && !topLevel.has(edge.to)) {
+            topLevel.add(edge.to);
+            pending.push(edge.to);
+          }
+        }
+      }
+      if (
+        !nodes.some(
+          (node) =>
+            node.type === "end" &&
+            node.http_response &&
+            node.status !== "cancelled" &&
+            topLevel.has(node.id),
+        )
+      ) {
+        errors.push({
+          rule: "http_response_required",
+          message:
+            "An HTTP Request trigger needs a reachable End with HTTP Response enabled.",
+          nodeId: triggerId,
+        });
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (node.type !== "end" || !node.http_response) continue;
+    const parsed = HttpResponseSchema.safeParse(node.http_response);
+    if (!parsed.success) {
+      errors.push({
+        rule: "invalid_http_response",
+        message: parsed.error.issues.map((issue) => issue.message).join("; "),
+        nodeId: node.id,
+      });
     }
   }
 

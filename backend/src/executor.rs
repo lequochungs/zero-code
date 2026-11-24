@@ -35,6 +35,17 @@ pub async fn execute_workflow_run(
     let Some(wf_record) = state.store.get_workflow(workflow_id) else {
         return Err(format!("Workflow \"{workflow_id}\" not found"));
     };
+    start_workflow_run(state, workflow_id, wf_record, payload, triggered_by, None)
+}
+
+pub(crate) fn start_workflow_run(
+    state: &Arc<AppState>,
+    workflow_id: &str,
+    wf_record: serde_json::Value,
+    payload: serde_json::Value,
+    triggered_by: &str,
+    http_token_id: Option<&str>,
+) -> Result<RunRecord, String> {
     let enabled = wf_record
         .get("enabled")
         .and_then(|v| v.as_bool())
@@ -62,14 +73,26 @@ pub async fn execute_workflow_run(
     {
         return Err("This backend currently supports item concurrency = skip only".into());
     }
-    let run_id = state.store.create_claimed_run(
-        workflow_id,
-        version,
-        triggered_by,
-        &payload,
-        key.as_deref(),
-        true,
-    )?;
+    let run_id = if http_token_id.is_some() {
+        state.store.create_claimed_run_with_http(
+            workflow_id,
+            version,
+            triggered_by,
+            &payload,
+            key.as_deref(),
+            true,
+            http_token_id,
+        )?
+    } else {
+        state.store.create_claimed_run(
+            workflow_id,
+            version,
+            triggered_by,
+            &payload,
+            key.as_deref(),
+            true,
+        )?
+    };
     let run = state.store.get_run(&run_id).ok_or("Run vanished")?;
     let state = state.clone();
     tokio::spawn(async move {
@@ -892,6 +915,25 @@ fn execute_node<'a>(
                     "cancelled" => RunTerminal::Cancelled,
                     _ => RunTerminal::Succeeded,
                 };
+                if let Some(config) = node.get("http_response") {
+                    if !nested && terminal != RunTerminal::Cancelled {
+                        let headers = config
+                            .get("headers")
+                            .map(|headers| render_value(headers, context))
+                            .transpose()?;
+                        let response = crate::workflow_http::EndResponse::new(
+                            config,
+                            headers.as_ref(),
+                            &output,
+                            terminal == RunTerminal::Failed,
+                        )?;
+                        runtime
+                            .state
+                            .store
+                            .set_http_run_response(&runtime.run_id, &response)
+                            .map_err(|error| error.to_string())?;
+                    }
+                }
                 Ok(NodeExec::terminal(output, terminal))
             }
             "wait" => execute_wait_node(runtime, node, context).await,

@@ -478,8 +478,16 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorDefinition> = {
   http: {
     id: "http",
     name: "HTTP Request",
-    description: "Make custom HTTP/REST API calls",
-    events: [],
+    description: "Receive or send HTTP requests",
+    events: [
+      {
+        id: "http.request",
+        name: "HTTP Request",
+        description:
+          "Accepts POST /hooks/http/:id with a workflow bearer token",
+        samplePayload: { message: "Which plan should I choose?" },
+      },
+    ],
     actions: [
       {
         id: "request",

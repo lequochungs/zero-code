@@ -10,6 +10,7 @@ mod terminal;
 mod workflow_agent_queue;
 mod workflow_git;
 mod workflow_github;
+mod workflow_http;
 mod workflow_linear;
 mod workflow_telegram;
 mod workspaces;
@@ -311,6 +312,12 @@ async fn main() {
             "/api/workflows/{id}/run",
             post(executor::trigger_workflow_run),
         )
+        .route(
+            "/api/workflows/{id}/http-token",
+            get(workflow_http::token_status)
+                .post(workflow_http::issue_token)
+                .delete(workflow_http::revoke_token),
+        )
         .route("/api/runs", get(executor::list_runs))
         .route("/api/runs/{id}", get(executor::get_run))
         .route("/api/runs/{id}/cancel", post(executor::cancel_run))
@@ -328,6 +335,8 @@ async fn main() {
         .route("/ws/terminal", get(terminal::ws_terminal_handler))
         .fallback(spa_fallback)
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
+        // Only these routes use workflow bearer tokens instead of app sessions.
+        .merge(workflow_http::endpoints())
         .with_state(state.clone());
 
     let addr = format!("{host}:{port}");
